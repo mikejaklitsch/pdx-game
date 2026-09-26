@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdx-game"
+version = "0.1.0"
+description = "Drive a running EU5 game from scripts: console commands, effects, pause, screenshots"
+requires-python = ">=3.10"
+readme = "README.md"
+
+[project.scripts]
+pdx-game = "pdx_game.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pdx_game*"]
