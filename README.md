@@ -80,6 +80,10 @@ terminal. It puts the bridge back every 2 seconds.
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
 | `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path |
 | `goto <location>` / `zoom N` | Move the camera, or scroll the mouse wheel over the map |
+| `select <location>` | Open the location window of a location |
+| `gui '<call>' [...]` | Run GUI data functions in order, e.g. `"[SetMapMode('development')]"` or `"[OpenLateralView('country_culture')]"` |
+| `hover X Y` | Move the cursor to window pixels (the pixels of a full-size screenshot), so the next screenshot shows that tooltip |
+| `release` | Stop holding pause or unpause; the player controls it again |
 | `inject` / `remove` / `watch` | Manage the bridge files |
 
 Examples:
@@ -89,6 +93,9 @@ pdx-game effect 'debug_log = "[GetDateString]"'
 pdx-game effect my_test.txt
 pdx-game console "tick_day 30"
 pdx-game screenshot --at paris --zoom 5
+pdx-game select paris                       # open the location window
+pdx-game hover 150 677 && pdx-game screenshot  # capture a tooltip
+pdx-game gui "[SetMapMode('development')]"
 ```
 
 `launch` and `quit` need `--approved`. This stops an agent from restarting
@@ -102,3 +109,10 @@ minutes unless you pass `--reason "..."`.
   press Start. If a patch changes that file, `launch` stops with an error.
   Start the game by hand in that case.
 - `pdx-game remove` deletes every bridge file from the mod folder.
+- `gui` writes each call into a one-shot widget in the bridge GUI file, so it can
+  call any global GUI function the game's own buttons use. A call cannot hold a
+  double quote. GUI functions take objects, not keys: `select` first saves the
+  location in a global variable with an effect, then calls
+  `[SelectLocation(GetGlobalVariable('agent_gui_location').Location)]`.
+  `ShowLocation` only moves the camera.
+- `hover` takes window focus and moves the real cursor.

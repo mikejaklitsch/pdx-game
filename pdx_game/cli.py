@@ -508,6 +508,31 @@ def run_oneshot(text: str, timeout: float, state: dict) -> str:
     return parse_ack(text, token)
 
 
+def gui_calls_text(calls: list[str]) -> str:
+    """One-shot bridge text that runs GUI data functions in order, then the ack.
+    Each call runs in its own child widget, so a failed call does not stop the ack."""
+    child = ('\twidget = {\n\t\tsize = { 0 0 }\n\t\tvisible_at_creation = no\n'
+             '\t\tvisible = "' + ALWAYS_VISIBLE + '"\n'
+             '\t\tstate = { name = _show on_start = "%s" }\n\t}\n')
+    children = "".join(child % c for c in calls + ["[ExecuteConsoleCommandsForced('run agent_ack.txt')]"])
+    return ('# pdx-game one-shot GUI calls (armed).\nwidget = {\n\tname = "agent_bridge_cmd"\n'
+            '\tsize = { 0 0 }\n\tvisible_at_creation = no\n\tvisible = "' + ALWAYS_VISIBLE + '"\n'
+            + children + '}\n')
+
+
+def run_gui_calls(calls: list[str], timeout: float, state: dict) -> tuple[str, list[str]]:
+    """Run GUI data functions, e.g. [OpenLateralView('x')]. Returns (date, GUI error lines)."""
+    calls = [c if c.startswith("[") else f"[{c}]" for c in calls]
+    for c in calls:
+        if '"' in c or "\n" in c:
+            raise GameError(f"a GUI call cannot hold a double quote or a newline: {c!r}")
+    etail = LogTail(ERROR_LOG)
+    date = run_oneshot(gui_calls_text(calls), timeout, state)
+    errors = [ln for ln in etail.poll().splitlines()
+              if "agent_bridge_cmd.gui" in ln or "pdx_data_factory" in ln]
+    return date, errors
+
+
 # ---------------------------------------------------------------- screenshot
 SHOT_PS1 = r"""param([string]$Out)
 Add-Type -AssemblyName System.Drawing
@@ -579,6 +604,41 @@ for ($i = 0; $i -lt [Math]::Abs($Steps); $i++) {
 # park the cursor on the top bar so no map tooltip covers the next screenshot
 [PdxZoom]::SetCursorPos([int](($r.L + $r.Ri) / 2), [int]($r.T + 50)) | Out-Null
 """
+
+
+HOVER_PS1 = r"""param([int]$X, [int]$Y)
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public class PdxHover { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); }
+'@
+[PdxHover]::SetProcessDPIAware() | Out-Null
+$h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxHover+R
+[PdxHover]::GetWindowRect($h, [ref]$r) | Out-Null
+[PdxHover]::SetForegroundWindow($h) | Out-Null
+# Two moves: the game shows a tooltip only after the cursor moves onto the widget.
+[PdxHover]::SetCursorPos($r.L + $X - 3, $r.T + $Y - 3) | Out-Null
+Start-Sleep -Milliseconds 100
+[PdxHover]::SetCursorPos($r.L + $X, $r.T + $Y) | Out-Null
+"""
+
+
+def hover(x: int, y: int):
+    """Move the cursor to (x, y) in window pixels, the pixels of a full-size screenshot."""
+    require_running()
+    WIN_TEMP.mkdir(parents=True, exist_ok=True)
+    ps1 = WIN_TEMP / "hover.ps1"
+    if read_text(ps1) != HOVER_PS1:
+        ps1.write_text(HOVER_PS1, encoding="utf-8")
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", to_win(ps1), "-X", str(x), "-Y", str(y)],
+        capture_output=True, text=True, cwd="/mnt/c")
+    if proc.returncode:
+        raise GameError("hover failed: " + (proc.stderr or proc.stdout).strip()[:400])
 
 
 def zoom(steps: int):
@@ -768,6 +828,18 @@ def cmd_pause(args, state):
         print("error.log:\n  " + "\n  ".join(errors))
 
 
+def cmd_release(args, state):
+    """Drop both pause wishes, so the bridge stops pressing pause and the
+    player controls it again. pause/unpause/launch set a wish again."""
+    date, _, errors = run_effect(
+        "if = { limit = { has_global_variable = agent_want_pause } remove_global_variable = agent_want_pause }\n"
+        "if = { limit = { has_global_variable = agent_want_unpause } remove_global_variable = agent_want_unpause }",
+        args.timeout, state)
+    print(f"released at {date}; the player controls pause")
+    if errors:
+        print("error.log:\n  " + "\n  ".join(errors))
+
+
 def cmd_speed(args, state):
     date = run_oneshot(f"""# pdx-game one-shot game speed (armed).
 widget = {{
@@ -865,6 +937,38 @@ def cmd_zoom(args, state):
     print(f"zoomed {'in' if args.steps > 0 else 'out'} {abs(args.steps)} steps")
 
 
+def print_gui_result(date, errors):
+    print(f"ran at {date}")
+    if errors:
+        print("error.log:\n  " + "\n  ".join(errors[:20]))
+
+
+def cmd_gui(args, state):
+    date, errors = run_gui_calls(args.calls, args.timeout, state)
+    print_gui_result(date, errors)
+
+
+def cmd_select(args, state):
+    if not re.fullmatch(r"[a-z0-9_]+", args.location):
+        raise GameError("a location key uses lowercase letters, digits and '_' only")
+    # The GUI has no lookup by key, so an effect saves the location in a global variable first.
+    _, _, errors = run_effect(
+        f"set_global_variable = {{ name = agent_gui_location value = location:{args.location} }}",
+        args.timeout, state)
+    if errors:
+        raise GameError(f"location:{args.location} failed:\n  " + "\n  ".join(errors[:10]))
+    date, gui_errors = run_gui_calls(["[SelectLocation(GetGlobalVariable('agent_gui_location').Location)]"],
+                                     args.timeout, state)
+    print(f"opened the location window of {args.location}")
+    print_gui_result(date, gui_errors)
+
+
+def cmd_hover(args, state):
+    hover(args.x, args.y)
+    time.sleep(args.wait)
+    print(f"cursor at {args.x},{args.y} (window pixels)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="pdx-game", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -894,6 +998,7 @@ def main(argv=None):
     p.add_argument("script", help="effect text, a file path, or - for stdin")
     add("pause", cmd_pause, "pause the game and keep it paused", timeout=30)
     add("unpause", cmd_pause, "unpause the game and keep it running", timeout=30)
+    add("release", cmd_release, "stop holding pause or unpause; the player controls it", timeout=30)
     add("date", cmd_date, "print the game date", timeout=30)
     p = add("speed", cmd_speed, "set the game speed (OnSetGameSpeed value)", timeout=60)
     p.add_argument("speed", type=int)
@@ -913,6 +1018,14 @@ def main(argv=None):
     p.add_argument("location", help="location key, e.g. mainz")
     p = add("zoom", cmd_zoom, "scroll the mouse wheel over the game; positive zooms in")
     p.add_argument("steps", type=int)
+    p = add("gui", cmd_gui, "run GUI data functions, e.g. [OpenLateralView('country_culture')]", timeout=60)
+    p.add_argument("calls", nargs="+", help="one argument per call; the brackets are optional")
+    p = add("select", cmd_select, "open the location window of a location", timeout=60)
+    p.add_argument("location", help="location key, e.g. paris")
+    p = add("hover", cmd_hover, "move the cursor to window pixels, so the next screenshot shows a tooltip")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p.add_argument("--wait", type=float, default=1.0, help="seconds to wait for the tooltip")
 
     args = ap.parse_args(argv)
     state = load_state()
