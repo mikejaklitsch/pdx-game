@@ -70,7 +70,7 @@ terminal. It puts the bridge back every 2 seconds.
 | `status` | Game process, bridge state, launch history |
 | `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. `--running` leaves it unpaused |
 | `quit --approved` | Kill the game process |
-| `effect '<script>'` | Run an effect. Also takes a file path, or `-` for stdin. Prints its `debug_log` lines and any error.log lines |
+| `effect '<script>'` | Run an effect. Also takes a file path, or `-` for stdin. Prints its `debug_log` lines (with the continuation lines of multi-line text) and any error.log lines. `--decode` strips text markup and expands `STRINGPAIRLIST` tooltip bodies, so a breakdown such as `[THIS.GetPop.GetGoodsInformation]` prints its factor lines |
 | `console <cmd> [<cmd> ...]` | Run console commands, one argument per command |
 | `pause` / `unpause` | Pause or unpause, and keep that state |
 | `speed N` | Set the game speed |
@@ -109,6 +109,15 @@ minutes unless you pass `--reason "..."`.
   press Start. If a patch changes that file, `launch` stops with an error.
   Start the game by hand in that case.
 - `pdx-game remove` deletes every bridge file from the mod folder.
+- `console`, `tick`, `speed`, `gui` and the other one-shot commands hot-reload
+  `gui/agent_bridge_cmd.gui`. The game can miss a reload. Each armed text
+  carries its command id, so two writes of the same command never look
+  unchanged to the game. Each one-shot first logs a start marker. With no
+  marker after 8 seconds, pdx-game writes the file again, up to three times,
+  and then stops with an error instead of waiting for the full timeout. The
+  ack sets a global variable that the armed widget checks, so a rewrite never
+  runs a command twice. `pdx-game inject` also resets a one-shot file that a
+  missed reload left armed.
 - `gui` writes each call into a one-shot widget in the bridge GUI file, so it can
   call any global GUI function the game's own buttons use. A call cannot hold a
   double quote. GUI functions take objects, not keys: `select` first saves the

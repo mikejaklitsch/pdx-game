@@ -26,6 +26,8 @@ import sys
 import time
 from pathlib import Path
 
+from pdx_game import markup
+
 STATE_DIR = Path.home() / ".local" / "state" / "pdx-game"
 PATHS_CACHE = STATE_DIR / "paths.json"
 GAME_FOLDER = "Europa Universalis V"
@@ -102,6 +104,7 @@ PADDING = "x" * 4096
 RUN_DIR = USER_DIR / "run"
 CMD_FILE = RUN_DIR / "agent_cmd.txt"
 ACK_FILE = RUN_DIR / "agent_ack.txt"
+START_FILE = RUN_DIR / "agent_start.txt"
 LOG_DIR = USER_DIR / "logs"
 DEBUG_LOG = LOG_DIR / "debug.log"
 ERROR_LOG = LOG_DIR / "error.log"
@@ -118,6 +121,20 @@ LOBBY_ANCHOR = "\t\t# start - MP when game already started and SP\n"
 WRAP_HEADER_LINES = 3
 
 ALWAYS_VISIBLE = "[Not(IsGameSpeedEqualOrGreaterThan('(int32)99'))]"
+
+# The game can miss a hot reload of the one-shot file. The start marker proves
+# that a reload happened; without it after NUDGE_AFTER seconds, pdx-game
+# writes the file again, NUDGES times at most.
+NUDGE_AFTER = 8.0
+NUDGES = 3
+
+
+def oneshot_guard(cid: str) -> str:
+    """Visible expression for an armed one-shot. The ack sets the variable, so a
+    rewrite of the same command cannot run it twice. The id in the expression
+    also makes each armed text unique: identical text written twice in a row
+    can read as unchanged to the game, which then skips the reload."""
+    return f"[Not(GetGlobalVariable('agent_cack_{cid}').IsSet)]"
 
 BRIDGE_TEXT = f"""# pdx-game bridge. pdx-game injects and repairs this file; do not edit it.
 
@@ -170,14 +187,16 @@ widget = {
 """
 
 
-def cmd_armed_text(commands: str) -> str:
-    return f"""# pdx-game one-shot console bridge (armed).
+def cmd_armed_text(commands: str, cid: str) -> str:
+    """One console call: the start marker, the commands, then the ack."""
+    chain = ";".join(["run agent_start.txt", commands, "run agent_ack.txt"])
+    return f"""# pdx-game one-shot console bridge (armed, command {cid}).
 widget = {{
 	name = "agent_bridge_cmd"
 	size = {{ 0 0 }}
 	visible_at_creation = no
-	visible = "{ALWAYS_VISIBLE}"
-	state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('{commands}')]" }}
+	visible = "{oneshot_guard(cid)}"
+	state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('{chain}')]" }}
 }}
 """
 
@@ -207,9 +226,9 @@ def lobby_start_text() -> str:
     return vanilla.replace(LOBBY_ANCHOR, widget + LOBBY_ANCHOR)
 
 
-def lobby_closed_ack_text() -> str:
+def lobby_closed_ack_text(cid: str) -> str:
     # The child shows only after the lobby closes, so its ack proves the start.
-    return f"""# pdx-game one-shot lobby-closed ack (armed).
+    return f"""# pdx-game one-shot lobby-closed ack (armed, command {cid}).
 widget = {{
 	name = "agent_bridge_cmd"
 	size = {{ 0 0 }}
@@ -412,7 +431,17 @@ LOG_PREFIX = re.compile(r"^\[[\d:]+\]\[[^\]]+\]: ")
 
 
 def lines_from(text: str, needle: str) -> list[str]:
-    return [LOG_PREFIX.sub("", ln) for ln in text.splitlines() if needle in ln]
+    """Log lines that contain needle, without the log prefix. A multi-line
+    message keeps its continuation lines: they have no log prefix of their own."""
+    out, inside = [], False
+    for ln in text.splitlines():
+        if LOG_PREFIX.match(ln):
+            inside = needle in ln
+            if inside:
+                out.append(LOG_PREFIX.sub("", ln))
+        elif inside:
+            out.append(ln)
+    return out
 
 
 def wait_for(tail: LogTail, token: str, timeout: float) -> str:
@@ -487,36 +516,73 @@ def run_console(commands: list[str], timeout: float, state: dict) -> str:
     for c in commands:
         if re.search(r"['\"\[\]\n;]", c):
             raise GameError(f"console command has a quote, bracket, newline or ';': {c!r}")
-    return run_oneshot(cmd_armed_text(";".join(commands + ["run agent_ack.txt"])), timeout, state)
+    return run_oneshot(lambda cid: cmd_armed_text(";".join(commands), cid), timeout, state)
 
 
-def run_oneshot(text: str, timeout: float, state: dict) -> str:
-    """Arm the one-shot bridge with text that runs agent_ack.txt. Returns the game date."""
+def run_oneshot(build, timeout: float, state: dict, nudge: bool = True) -> str:
+    """Arm the one-shot bridge and wait for its ack. Returns the game date.
+
+    build(cid) returns the armed text. It runs agent_start.txt first and
+    agent_ack.txt last, and uses oneshot_guard(cid) as its visible expression.
+    With nudge, a missing start marker means the game missed the reload, so
+    the file is written again. nudge=False is for text without a start marker.
+    """
     require_running()
     ensure_bridge(state)
     target = bridge_target(state)
     cid = new_id()
+    start_token = f"AGENT_CSTART {cid} "
     token = f"AGENT_CACK {cid} "
-    write_bom(ACK_FILE, f'debug_log = "AGENT_CACK {cid} [GetDateString] {PADDING}"\n')
+    write_bom(START_FILE, f'debug_log = "AGENT_CSTART {cid} {PADDING}"\n')
+    # The ack reads the variable it sets: a variable that no script reads
+    # puts a "set but never used" line in error.log on every command.
+    write_bom(ACK_FILE,
+              f"set_global_variable = {{ name = agent_cack_{cid} value = yes days = 30 }}\n"
+              f"if = {{\n\tlimit = {{ has_global_variable = agent_cack_{cid} }}\n"
+              f'\tdebug_log = "AGENT_CACK {cid} [GetDateString] {PADDING}"\n}}\n')
     dtail = LogTail(DEBUG_LOG)
-    write_bom(target / CMD_GUI, text)
+    armed = build(cid)
+    write_bom(target / CMD_GUI, armed)
     try:
+        if nudge:
+            wait_for_reload(dtail, start_token, target, armed)
         text = wait_for(dtail, token, timeout)
     finally:
         write_bom(target / CMD_GUI, CMD_IDLE_TEXT)
         write_bom(ACK_FILE, NOOP_TEXT)
+        write_bom(START_FILE, NOOP_TEXT)
     return parse_ack(text, token)
 
 
-def gui_calls_text(calls: list[str]) -> str:
-    """One-shot bridge text that runs GUI data functions in order, then the ack.
-    Each call runs in its own child widget, so a failed call does not stop the ack."""
+def wait_for_reload(tail: LogTail, start_token: str, target: Path, armed: str) -> None:
+    """Wait for the start marker. Write the armed file again when it is late."""
+    for attempt in range(1, NUDGES + 1):
+        try:
+            wait_for(tail, start_token, NUDGE_AFTER)
+            return
+        except Timeout:
+            if attempt == NUDGES:
+                raise GameError(
+                    f"the game did not reload {CMD_GUI} after {NUDGES} writes, so console "
+                    "commands cannot run. The polling bridge still works (effect, date). "
+                    "A game restart recovers the one-shot bridge; ask the user first.")
+            write_bom(target / CMD_GUI, armed + f"# rewrite {attempt}: the game missed a reload\n")
+
+
+def gui_calls_text(calls: list[str], cid: str) -> str:
+    """One-shot bridge text that runs the start marker, GUI data functions in
+    order, then the ack. Each call runs in its own child widget, so a failed
+    call does not stop the ack."""
     child = ('\twidget = {\n\t\tsize = { 0 0 }\n\t\tvisible_at_creation = no\n'
              '\t\tvisible = "' + ALWAYS_VISIBLE + '"\n'
              '\t\tstate = { name = _show on_start = "%s" }\n\t}\n')
-    children = "".join(child % c for c in calls + ["[ExecuteConsoleCommandsForced('run agent_ack.txt')]"])
-    return ('# pdx-game one-shot GUI calls (armed).\nwidget = {\n\tname = "agent_bridge_cmd"\n'
-            '\tsize = { 0 0 }\n\tvisible_at_creation = no\n\tvisible = "' + ALWAYS_VISIBLE + '"\n'
+    children = "".join(child % c for c in
+                       ["[ExecuteConsoleCommandsForced('run agent_start.txt')]"] + calls
+                       + ["[ExecuteConsoleCommandsForced('run agent_ack.txt')]"])
+    return (f'# pdx-game one-shot GUI calls (armed, command {cid}).\nwidget = {{\n'
+            '\tname = "agent_bridge_cmd"\n'
+            '\tsize = { 0 0 }\n\tvisible_at_creation = no\n'
+            '\tvisible = "' + oneshot_guard(cid) + '"\n'
             + children + '}\n')
 
 
@@ -527,7 +593,7 @@ def run_gui_calls(calls: list[str], timeout: float, state: dict) -> tuple[str, l
         if '"' in c or "\n" in c:
             raise GameError(f"a GUI call cannot hold a double quote or a newline: {c!r}")
     etail = LogTail(ERROR_LOG)
-    date = run_oneshot(gui_calls_text(calls), timeout, state)
+    date = run_oneshot(lambda cid: gui_calls_text(calls, cid), timeout, state)
     errors = [ln for ln in etail.poll().splitlines()
               if "agent_bridge_cmd.gui" in ln or "pdx_data_factory" in ln]
     return date, errors
@@ -676,6 +742,12 @@ def cmd_status(args, state):
 
 def cmd_inject(args, state):
     repaired = ensure_bridge(state, args.mod)
+    # A one-shot left armed means the game missed a reload. Writing the idle
+    # text changes the file, so the game reloads it.
+    cmd_gui = bridge_target(state) / CMD_GUI
+    if read_text(cmd_gui) != "\ufeff" + CMD_IDLE_TEXT:
+        write_bom(cmd_gui, CMD_IDLE_TEXT)
+        repaired.append(CMD_GUI + " (reset to idle)")
     print(f"bridge in mod '{state['target']}': "
           + ("wrote " + ", ".join(repaired) if repaired else "already current"))
     if repaired and game_pid():
@@ -751,7 +823,7 @@ def cmd_launch(args, state):
     t1 = time.time()
     write_bom(lobby, lobby_start_text())
     try:
-        run_oneshot(lobby_closed_ack_text(), 120, state)
+        run_oneshot(lobby_closed_ack_text, 120, state, nudge=False)
     finally:
         lobby.unlink(missing_ok=True)
     print(f"lobby closed after {time.time() - t1:.0f} s", flush=True)
@@ -791,8 +863,10 @@ def cmd_quit(args, state):
     raise GameError(f"pid {pid} is still running")
 
 
-def print_effect_result(date, out, errors):
+def print_effect_result(date, out, errors, decode_markup=False):
     print(f"ok, game date {date}")
+    if decode_markup:
+        out = [d for ln in out for d in markup.decode_line(ln)]
     for ln in out:
         print("  " + ln)
     if errors:
@@ -810,7 +884,7 @@ def cmd_effect(args, state):
     body = sys.stdin.read() if args.script == "-" else (
         Path(args.script).read_text(encoding="utf-8-sig") if is_file(args.script)
         else args.script)
-    print_effect_result(*run_effect(body, args.timeout, state))
+    print_effect_result(*run_effect(body, args.timeout, state), decode_markup=args.decode)
 
 
 def set_pause_wish(want: str, timeout: float, state: dict):
@@ -841,12 +915,18 @@ def cmd_release(args, state):
 
 
 def cmd_speed(args, state):
-    date = run_oneshot(f"""# pdx-game one-shot game speed (armed).
+    date = run_oneshot(lambda cid: f"""# pdx-game one-shot game speed (armed, command {cid}).
 widget = {{
 	name = "agent_bridge_cmd"
 	size = {{ 0 0 }}
 	visible_at_creation = no
-	visible = "{ALWAYS_VISIBLE}"
+	visible = "{oneshot_guard(cid)}"
+	widget = {{
+		size = {{ 0 0 }}
+		visible_at_creation = no
+		visible = "{ALWAYS_VISIBLE}"
+		state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_start.txt')]" }}
+	}}
 	widget = {{
 		size = {{ 0 0 }}
 		visible_at_creation = no
@@ -996,6 +1076,8 @@ def main(argv=None):
     p.add_argument("--approved", action="store_true", help="the user approved this quit")
     p = add("effect", cmd_effect, "run an effect; prints its debug_log lines", timeout=30)
     p.add_argument("script", help="effect text, a file path, or - for stdin")
+    p.add_argument("--decode", action="store_true",
+                   help="strip text markup and expand STRINGPAIRLIST tooltip bodies (factor breakdowns)")
     add("pause", cmd_pause, "pause the game and keep it paused", timeout=30)
     add("unpause", cmd_pause, "unpause the game and keep it running", timeout=30)
     add("release", cmd_release, "stop holding pause or unpause; the player controls it", timeout=30)
