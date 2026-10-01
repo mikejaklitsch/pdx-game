@@ -73,17 +73,20 @@ terminal. It puts the bridge back every 2 seconds.
 | `effect '<script>'` | Run an effect. Also takes a file path, or `-` for stdin. Prints its `debug_log` lines (with the continuation lines of multi-line text) and any error.log lines. `--decode` strips text markup and expands `STRINGPAIRLIST` tooltip bodies, so a breakdown such as `[THIS.GetPop.GetGoodsInformation]` prints its factor lines |
 | `console <cmd> [<cmd> ...]` | Run console commands, one argument per command |
 | `pause` / `unpause` | Pause or unpause, and keep that state |
+| `release` / `sleep` | Stop holding pause or unpause; the player controls it again. Then the bridge sleeps (see below). `release --keep-bridge` keeps the bridge awake |
+| `wake` | Wake a sleeping bridge now. Every command that needs the bridge also wakes it |
 | `speed N` | Set the game speed |
 | `date` | Print the game date |
 | `tick N` | Advance N days with `tick_day` |
 | `save <name>` | Save the game and wait until the file is written |
+| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause on that exact day and save when a name is given. `--speed N` sets the speed first. A game-side timer variable that expires on the target day makes the bridge press pause, so the stop is exact at any speed; the command reads the date from script (`current_year`/`current_month`/`current_day`) only to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
+| `stall-watch` | Report once when the game date stops while unpause is wanted. See [Stall watch](#stall-watch) |
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
 | `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path |
 | `goto <location>` / `zoom N` | Move the camera, or scroll the mouse wheel over the map |
 | `select <location>` | Open the location window of a location |
-| `gui '<call>' [...]` | Run GUI data functions in order, e.g. `"[SetMapMode('development')]"` or `"[OpenLateralView('country_culture')]"` |
+| `gui '<call>' [...]` | Run GUI data functions in order, e.g. `"[SetMapMode('development')]"` or `"[OpenLateralView('country_culture')]"`. It runs actions and does not print return values (see Notes) |
 | `hover X Y` | Move the cursor to window pixels (the pixels of a full-size screenshot), so the next screenshot shows that tooltip |
-| `release` | Stop holding pause or unpause; the player controls it again |
 | `inject` / `remove` / `watch` | Manage the bridge files |
 
 Examples:
@@ -102,9 +105,67 @@ pdx-game gui "[SetMapMode('development')]"
 your game without asking. `launch` also refuses a second launch within 10
 minutes unless you pass `--reason "..."`.
 
+## Stall watch
+
+During a test, an agent unpauses the game and expects it to run. `stall-watch`
+tells that agent when the game date stops. Start one right after `launch`, as
+a background task of the session that owns the test. Only that session sees
+its output, so other sessions get no messages.
+
+```bash
+pdx-game stall-watch --exit-on-alert     # Claude Code: run_in_background
+```
+
+It reads the game date and the pause wish every `--poll` seconds (default 10).
+Only the `unpause` wish makes a still date a stall. After `pause`, `release` or
+a run-to stop, a still game is expected. It prints one line for each change,
+never one line for each read:
+
+| Line | Meaning |
+|---|---|
+| `WATCHING ...` | The settings, at start |
+| `READY date D, wish W` | The first read worked |
+| `STALL game date stuck at D for N s while unpause is wanted` | Alert. The date did not move for `--after` seconds (default 60) |
+| `STALL no answer from the game for N s ...` | Alert. The game gave no date |
+| `RESUMED date D` / `CLEARED ...` | The date moves again, or the wish is no longer unpause |
+| `LOCK-BUSY N s: ...` / `LOCK-FREE after N s` | Alert. Another pdx-game command held the lock for `--after` seconds |
+| `GAME-EXITED` | The game process ended |
+| `WATCH-END reason ...` | The last line. Reasons: game exited, max duration, first alert, stopped |
+
+- A read waits at most 2 s for the lock. With a busy lock, it skips that read.
+- `--exit-on-alert` exits with code 3 on the first alert. A background task
+  then notifies its session. Without it, the watch continues until the game
+  exits or `--max-duration` (default 7200 s) ends.
+- One stall-watch runs per machine. The pid file is
+  `~/.local/state/pdx-game/stall-watch.pid`. A second one prints the owner and
+  exits with code 0.
+- A sleeping bridge stays asleep: stall-watch does not wake it.
+
+## Bridge sleep
+
+The bridge runs `run agent_cmd.txt` every 2 seconds. Each run revalidates
+script in the game, and the game can stutter. So `release` (and `sleep`, the
+same command) removes the bridge files after it drops the pause wishes. The
+game stops the poll when the file goes. The state file keeps the target mod.
+The widget registry (`gui/scripted_widgets/agent_bridge.txt`) stays as an
+empty file with a BOM. A deleted registry makes the game log two lines in
+`error.log`: "VFSOpen Error ... agent_bridge.txt not found" and "should be in
+utf8-bom encoding". `pdx-game remove` deletes the registry, so it causes these
+two lines once. They are expected.
+
+The next command that needs the bridge (`effect`, `date`, `pause`, `console`,
+`speed`, `gui` and the others) writes the files back. Then it waits up to 30 s
+more for the game to reload them before it gives up. A one-shot command first
+runs an empty effect to prove the reload. `status` shows a sleeping bridge.
+`watch` does not wake a sleeping bridge.
+
+The game reloads a removed bridge only if it started with the bridge. This is
+the same rule as for a deploy that wipes the mod folder.
+
 ## Notes
 
-- Commands take a file lock, so two callers cannot interleave.
+- Commands take a file lock, so two callers cannot interleave. `run-to` and
+  `stall-watch` take it only for each step, so other commands run between steps.
 - `launch` edits a temporary copy of the vanilla `multiplayer_lobby.gui` to
   press Start. If a patch changes that file, `launch` stops with an error.
   Start the game by hand in that case.
@@ -124,4 +185,23 @@ minutes unless you pass `--reason "..."`.
   location in a global variable with an effect, then calls
   `[SelectLocation(GetGlobalVariable('agent_gui_location').Location)]`.
   `ShowLocation` only moves the camera.
+- `gui` runs actions. It does not print the value that a function returns. To
+  read a value, use an effect with `debug_log` and `--decode`:
+
+  ```bash
+  pdx-game effect --decode - <<'EOF'
+  c:TPS = { debug_log = "X [THIS.GetCountry.GetDescriptionFor('monthly_war_exhaustion')]" }
+  EOF
+  ```
+
+  A failed GUI function shows in the `error.log` lines that `gui` prints.
+- `gui` and `speed` run the start marker and the ack as two console calls. The
+  console rejects a second call in the same frame ("You can't add new commands
+  while the console is still running commands"). So the ack retries every
+  second until it lands. Before this retry, `speed` and `gui` always timed out
+  with "no ack within 60 s", although the speed and the calls worked.
+- Each effect file adds its script to the game for the session. The game warns
+  in `error.log` about a variable that this script only sets or only reads,
+  with "Possible match" lines under it. So each effect carries a branch that
+  never runs and that sets and reads every bridge variable.
 - `hover` takes window focus and moves the real cursor.

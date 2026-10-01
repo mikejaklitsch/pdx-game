@@ -21,9 +21,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pdx_game import markup
@@ -128,6 +130,9 @@ ALWAYS_VISIBLE = "[Not(IsGameSpeedEqualOrGreaterThan('(int32)99'))]"
 NUDGE_AFTER = 8.0
 NUDGES = 3
 
+# Extra seconds for the game to hot-reload a bridge that was asleep or wiped
+WAKE_GRACE = 30.0
+
 
 def oneshot_guard(cid: str) -> str:
     """Visible expression for an armed one-shot. The ack sets the variable, so a
@@ -135,6 +140,9 @@ def oneshot_guard(cid: str) -> str:
     also makes each armed text unique: identical text written twice in a row
     can read as unchanged to the game, which then skips the reload."""
     return f"[Not(GetGlobalVariable('agent_cack_{cid}').IsSet)]"
+
+# A run-to pause is armed and its timer has run out
+PAUSE_TIMER_FIRED = "And(GetGlobalVariable('agent_pause_armed').IsSet, Not(GetGlobalVariable('agent_pause_timer').IsSet))"
 
 BRIDGE_TEXT = f"""# pdx-game bridge. pdx-game injects and repairs this file; do not edit it.
 
@@ -168,7 +176,17 @@ widget = {{
 	name = "agent_bridge_unpause"
 	size = {{ 0 0 }}
 	visible_at_creation = no
-	visible = "[And(GetGlobalVariable('agent_want_unpause').IsSet, IsGameUserPaused)]"
+	visible = "[And(GetGlobalVariable('agent_want_unpause').IsSet, And(IsGameUserPaused, Not({PAUSE_TIMER_FIRED})))]"
+	state = {{ name = _show on_start = "[OnPause]" }}
+}}
+
+# run-to: pauses on the day the timer variable expires. The game expires it on its
+# daily tick, so the pause lands on the exact day, however fast the game runs.
+widget = {{
+	name = "agent_bridge_pause_at"
+	size = {{ 0 0 }}
+	visible_at_creation = no
+	visible = "[And({PAUSE_TIMER_FIRED}, Not(IsGameUserPaused))]"
 	state = {{ name = _show on_start = "[OnPause]" }}
 }}
 """
@@ -176,8 +194,11 @@ widget = {{
 REGISTRY_TEXT = """gui/agent_bridge.gui = agent_bridge
 gui/agent_bridge.gui = agent_bridge_pause
 gui/agent_bridge.gui = agent_bridge_unpause
+gui/agent_bridge.gui = agent_bridge_pause_at
 gui/agent_bridge_cmd.gui = agent_bridge_cmd
 """
+
+REGISTRY_ASLEEP_TEXT = "# pdx-game: the bridge sleeps. The next pdx-game command writes the entries back.\n"
 
 CMD_IDLE_TEXT = """# pdx-game one-shot console bridge (idle).
 widget = {
@@ -279,29 +300,58 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    # Write and rename, so stall-watch never reads half a file
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    (STATE_DIR / "state.json").write_text(json.dumps(state, indent=2))
+    tmp = STATE_DIR / f"state.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(state, indent=2))
+    os.replace(tmp, STATE_DIR / "state.json")
+
+
+def record_wish(state: dict, want: str) -> None:
+    """Record the last pause wish (pause, unpause or release). stall-watch reads
+    it when the game gives no answer."""
+    state["wish"] = {"want": want, "time": time.time(), "pid": os.getpid()}
+
+
+class LockBusy(GameError):
+    pass
 
 
 class CommandLock:
-    """Serializes pdx-game commands, so two agents cannot interleave writes."""
+    """Serializes pdx-game commands, so two agents cannot interleave writes.
+    wait is the number of seconds to wait for a busy lock."""
+
+    def __init__(self, wait: float = 60):
+        self.wait = wait
 
     def __enter__(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self.fh = open(STATE_DIR / "lock", "w")
-        deadline = time.time() + 60
+        deadline = time.time() + self.wait
         while True:
             try:
                 fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except BlockingIOError:
-                if time.time() > deadline:
-                    raise GameError("another pdx-game command holds the lock for over 60 s")
-                time.sleep(0.5)
+                if time.time() >= deadline:
+                    self.fh.close()
+                    raise LockBusy(f"another pdx-game command holds the lock for over {self.wait:.0f} s")
+                time.sleep(min(0.5, max(0.05, deadline - time.time())))
 
     def __exit__(self, *exc):
         fcntl.flock(self.fh, fcntl.LOCK_UN)
         self.fh.close()
+
+
+def locked_step(fn):
+    """Run fn(state) under the lock with a fresh state, then save the state.
+    A long command runs each step this way, so other commands can run between steps."""
+    with CommandLock():
+        state = load_state()
+        try:
+            return fn(state)
+        finally:
+            save_state(state)
 
 
 # ---------------------------------------------------------------- game process
@@ -375,15 +425,44 @@ def ensure_bridge(state: dict, requested: str | None = None) -> list[str]:
         repaired.append(CMD_GUI)
     if read_text(CMD_FILE) is None:
         write_bom(CMD_FILE, NOOP_TEXT)
+    state.pop("asleep", None)
     return repaired
 
 
-def remove_bridge_files(target: Path) -> list[str]:
+def ensure_awake(state: dict) -> bool:
+    """ensure_bridge for a command that uses the bridge. Returns True when the
+    poll file was missing (asleep or wiped), so the game must reload it first."""
+    asleep = state.get("asleep")
+    woke = BRIDGE_GUI in ensure_bridge(state)
+    if woke:
+        print("pdx-game: " + ("woke the sleeping bridge" if asleep else "re-injected the bridge")
+              + "; waiting for the game to reload it", file=sys.stderr, flush=True)
+    return woke
+
+
+def remove_bridge_files(target: Path, keep: tuple[str, ...] = ()) -> list[str]:
     removed = []
     for rel in (BRIDGE_GUI, CMD_GUI, REGISTRY, LOBBY_GUI):
-        if (target / rel).exists():
+        if rel not in keep and (target / rel).exists():
             (target / rel).unlink()
             removed.append(rel)
+    return removed
+
+
+def sleep_bridge(state: dict) -> list[str]:
+    """Remove the bridge files, so the game stops its 2-second poll. Each poll
+    runs a console command that revalidates script, and the game stutters.
+    The state keeps the target mod; the next command that needs the bridge
+    writes it back (ensure_awake)."""
+    target = bridge_target(state)
+    # Empty the registry before the GUI files go, and keep the file. A deleted
+    # registry makes the game log "VFSOpen Error ... not found" and a BOM warning.
+    if (target / REGISTRY).exists():
+        write_bom(target / REGISTRY, REGISTRY_ASLEEP_TEXT)
+    removed = remove_bridge_files(target, keep=(REGISTRY,))
+    write_bom(CMD_FILE, NOOP_TEXT)
+    state["target"] = target.name
+    state["asleep"] = time.time()
     return removed
 
 
@@ -474,10 +553,34 @@ def new_id() -> str:
     return str(int(time.time() * 1000))
 
 
+# Variables that pdx-game sets or reads in script. The GUI reads and the
+# localization reads do not count for the engine.
+BRIDGE_GLOBALS = ("agent_want_pause", "agent_want_unpause", "agent_pause_armed",
+                  "agent_pause_timer", "agent_gui_location")
+BRIDGE_LOCALS = ("agent_y", "agent_m", "agent_d")
+
+# The engine warns in error.log about a variable that its script only reads or
+# only sets, and lists "Possible match" names under it. Each `run` adds its
+# effects to that script for the session. So a branch that never runs, but sets
+# and reads every bridge variable, stops the warnings. It goes after the
+# caller's lines, so their line numbers do not move.
+VARIABLE_TOUCH = (
+    "\tif = {\n\t\tlimit = {\n\t\t\talways = no\n"
+    + "".join(f"\t\t\thas_global_variable = {v}\n" for v in BRIDGE_GLOBALS)
+    + "".join(f"\t\t\thas_local_variable = {v}\n" for v in BRIDGE_LOCALS)
+    + "\t\t}\n"
+    + "".join(f"\t\tset_global_variable = {v}\n" for v in BRIDGE_GLOBALS)
+    + "".join(f"\t\tset_local_variable = {v}\n" for v in BRIDGE_LOCALS)
+    + "\t}\n")
+
+
 def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], list[str]]:
     """Run an effect through the polling bridge. Returns (date, debug lines, error lines)."""
     require_running()
-    ensure_bridge(state)
+    woke = ensure_awake(state)
+    if woke:
+        # The poll runs the command as soon as the game reloads the bridge
+        timeout += WAKE_GRACE
     cid = new_id()
     token = f"AGENT_ACK {cid} "
     inner = "\n".join("\t" + ln for ln in body.strip("\n").splitlines())
@@ -486,6 +589,7 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
         f"\tlimit = {{ NOT = {{ has_global_variable = agent_cmd_{cid} }} }}\n"
         f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
         f"{inner}\n"
+        f"{VARIABLE_TOUCH}"
         f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
         "}\n")
     dtail, etail = LogTail(DEBUG_LOG), LogTail(ERROR_LOG)
@@ -497,6 +601,8 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
         write_bom(CMD_FILE, NOOP_TEXT)
         raise Timeout("the effect gave no ack. If the game started before the bridge "
                       "existed, it needs one restart."
+                      + (" The bridge was asleep or missing, and the game did not reload it. "
+                         "release --keep-bridge avoids the sleep." if woke else "")
                       + ("\nerror.log:\n  " + "\n  ".join(errors[:20]) if errors else ""))
     write_bom(CMD_FILE, NOOP_TEXT)
     date = parse_ack(text, token)
@@ -528,7 +634,9 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True) -> str:
     the file is written again. nudge=False is for text without a start marker.
     """
     require_running()
-    ensure_bridge(state)
+    if ensure_awake(state):
+        # An empty effect proves that the game reloaded the bridge files
+        run_effect("", WAKE_GRACE, state)
     target = bridge_target(state)
     cid = new_id()
     start_token = f"AGENT_CSTART {cid} "
@@ -572,18 +680,28 @@ def wait_for_reload(tail: LogTail, start_token: str, target: Path, armed: str) -
 def gui_calls_text(calls: list[str], cid: str) -> str:
     """One-shot bridge text that runs the start marker, GUI data functions in
     order, then the ack. Each call runs in its own child widget, so a failed
-    call does not stop the ack."""
+    call does not stop the ack.
+
+    The ack retries every second. In the same frame as the start marker, the
+    console rejects it: "You can't add new commands while the console is still
+    running commands." The ack sets the guard variable, so the parent hides,
+    and run_oneshot writes the idle text after the ack."""
     child = ('\twidget = {\n\t\tsize = { 0 0 }\n\t\tvisible_at_creation = no\n'
              '\t\tvisible = "' + ALWAYS_VISIBLE + '"\n'
              '\t\tstate = { name = _show on_start = "%s" }\n\t}\n')
     children = "".join(child % c for c in
-                       ["[ExecuteConsoleCommandsForced('run agent_start.txt')]"] + calls
-                       + ["[ExecuteConsoleCommandsForced('run agent_ack.txt')]"])
+                       ["[ExecuteConsoleCommandsForced('run agent_start.txt')]"] + calls)
+    ack = ('\twidget = {\n\t\tsize = { 0 0 }\n\t\tvisible_at_creation = no\n'
+           '\t\tvisible = "' + ALWAYS_VISIBLE + '"\n'
+           "\t\tstate = { name = _show on_start = \"[PdxGuiWidget.TriggerAnimation('agent_ack_retry')]\" }\n"
+           '\t\tstate = {\n\t\t\tname = agent_ack_retry\n\t\t\tduration = 1\n'
+           "\t\t\ton_finish = \"[ExecuteConsoleCommandsForced('run agent_ack.txt')]\"\n"
+           '\t\t\tnext = agent_ack_retry\n\t\t}\n\t}\n')
     return (f'# pdx-game one-shot GUI calls (armed, command {cid}).\nwidget = {{\n'
             '\tname = "agent_bridge_cmd"\n'
             '\tsize = { 0 0 }\n\tvisible_at_creation = no\n'
             '\tvisible = "' + oneshot_guard(cid) + '"\n'
-            + children + '}\n')
+            + children + ack + '}\n')
 
 
 def run_gui_calls(calls: list[str], timeout: float, state: dict) -> tuple[str, list[str]]:
@@ -595,7 +713,7 @@ def run_gui_calls(calls: list[str], timeout: float, state: dict) -> tuple[str, l
     etail = LogTail(ERROR_LOG)
     date = run_oneshot(lambda cid: gui_calls_text(calls, cid), timeout, state)
     errors = [ln for ln in etail.poll().splitlines()
-              if "agent_bridge_cmd.gui" in ln or "pdx_data_factory" in ln]
+              if "agent_bridge_cmd.gui" in ln or "pdx_data_factory" in ln or "pdx_data_callstack" in ln]
     return date, errors
 
 
@@ -727,13 +845,21 @@ def zoom(steps: int):
 def cmd_status(args, state):
     pid = game_pid()
     print(f"game: {'running, pid ' + str(pid) if pid else 'not running'}")
-    try:
-        target = bridge_target(state)
-        ok = all(read_text(target / r) == "\ufeff" + t
-                 for r, t in ((BRIDGE_GUI, BRIDGE_TEXT), (REGISTRY, REGISTRY_TEXT)))
-        print(f"bridge: {'present' if ok else 'missing or changed'} in mod '{target.name}'")
-    except GameError as e:
-        print(f"bridge: {e}")
+    if state.get("asleep"):
+        ago = (time.time() - state["asleep"]) / 60
+        print(f"bridge: asleep for {ago:.0f} min in mod '{state.get('target')}'; "
+              "the next command that needs it wakes it")
+    else:
+        try:
+            target = bridge_target(state)
+            ok = all(read_text(target / r) == "\ufeff" + t
+                     for r, t in ((BRIDGE_GUI, BRIDGE_TEXT), (REGISTRY, REGISTRY_TEXT)))
+            print(f"bridge: {'present' if ok else 'missing or changed'} in mod '{target.name}'")
+        except GameError as e:
+            print(f"bridge: {e}")
+    wish = state.get("wish")
+    if wish:
+        print(f"last wish: {wish['want']}, {(time.time() - wish['time']) / 60:.0f} min ago")
     launches = state.get("launches", [])
     if launches:
         ago = time.time() - launches[-1]
@@ -762,6 +888,7 @@ def cmd_remove(args, state):
     removed = remove_bridge_files(USER_DIR / "mod" / target)
     write_bom(CMD_FILE, NOOP_TEXT)
     state.pop("target", None)
+    state.pop("asleep", None)
     print(f"removed from '{target}': " + (", ".join(removed) if removed else "nothing"))
 
 
@@ -770,7 +897,9 @@ def cmd_watch(args, state):
     print(f"watching the bridge for {args.duration:.0f} s", flush=True)
     while time.time() < end:
         with CommandLock():
-            repaired = ensure_bridge(state)
+            # Read the state again: another command can put the bridge to sleep
+            state = load_state()
+            repaired = [] if state.get("asleep") else ensure_bridge(state)
             save_state(state)
         if repaired:
             print(time.strftime("%H:%M:%S"), "re-injected", ", ".join(repaired), flush=True)
@@ -887,11 +1016,17 @@ def cmd_effect(args, state):
     print_effect_result(*run_effect(body, args.timeout, state), decode_markup=args.decode)
 
 
+DISARM = "if = { limit = { has_global_variable = agent_pause_armed } remove_global_variable = agent_pause_armed }\n"
+
+
 def set_pause_wish(want: str, timeout: float, state: dict):
     drop = "agent_want_unpause" if want == "agent_want_pause" else "agent_want_pause"
-    return run_effect(
-        f"if = {{ limit = {{ has_global_variable = {drop} }} remove_global_variable = {drop} }}\n"
+    result = run_effect(
+        DISARM
+        + f"if = {{ limit = {{ has_global_variable = {drop} }} remove_global_variable = {drop} }}\n"
         f"set_global_variable = {want}", timeout, state)
+    record_wish(state, want.replace("agent_want_", ""))
+    return result
 
 
 def cmd_pause(args, state):
@@ -904,43 +1039,32 @@ def cmd_pause(args, state):
 
 def cmd_release(args, state):
     """Drop both pause wishes, so the bridge stops pressing pause and the
-    player controls it again. pause/unpause/launch set a wish again."""
+    player controls it again. pause/unpause/launch set a wish again. Then the
+    bridge sleeps, unless --keep-bridge. `sleep` is the same command."""
     date, _, errors = run_effect(
-        "if = { limit = { has_global_variable = agent_want_pause } remove_global_variable = agent_want_pause }\n"
+        DISARM
+        + "if = { limit = { has_global_variable = agent_want_pause } remove_global_variable = agent_want_pause }\n"
         "if = { limit = { has_global_variable = agent_want_unpause } remove_global_variable = agent_want_unpause }",
         args.timeout, state)
-    print(f"released at {date}; the player controls pause")
+    record_wish(state, "release")
+    if getattr(args, "keep_bridge", False):
+        print(f"released at {date}; the player controls pause")
+    else:
+        sleep_bridge(state)
+        print(f"released at {date}; the player controls pause. The bridge sleeps; "
+              "the next pdx-game command that needs it wakes it")
     if errors:
         print("error.log:\n  " + "\n  ".join(errors))
 
 
+def cmd_wake(args, state):
+    date, _, _ = run_effect("", args.timeout, state)
+    print(f"bridge awake at {date}")
+
+
 def cmd_speed(args, state):
-    date = run_oneshot(lambda cid: f"""# pdx-game one-shot game speed (armed, command {cid}).
-widget = {{
-	name = "agent_bridge_cmd"
-	size = {{ 0 0 }}
-	visible_at_creation = no
-	visible = "{oneshot_guard(cid)}"
-	widget = {{
-		size = {{ 0 0 }}
-		visible_at_creation = no
-		visible = "{ALWAYS_VISIBLE}"
-		state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_start.txt')]" }}
-	}}
-	widget = {{
-		size = {{ 0 0 }}
-		visible_at_creation = no
-		visible = "{ALWAYS_VISIBLE}"
-		state = {{ name = _show on_start = "[OnSetGameSpeed('(int32){args.speed}')]" }}
-	}}
-	widget = {{
-		size = {{ 0 0 }}
-		visible_at_creation = no
-		visible = "{ALWAYS_VISIBLE}"
-		state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_ack.txt')]" }}
-	}}
-}}
-""", args.timeout, state)
+    # The same GUI one-shot as `gui`, with its retried ack
+    date, _ = run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], args.timeout, state)
     print(f"speed set to {args.speed} at {date}")
 
 
@@ -959,24 +1083,305 @@ def cmd_tick(args, state):
     print(f"ticked {args.days} day(s), game date {date}")
 
 
-def cmd_save(args, state):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.name):
+def save_game(name: str, timeout: float, state: dict) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise GameError("save names may use letters, digits, '_' and '-' only")
     start = time.time()
-    date = run_console([f"save {args.name}"], args.timeout, state)
+    date = run_console([f"save {name}"], timeout, state)
     # The game writes <name>.eu5.tmp and renames it when done.
-    p = SAVE_DIR / f"{args.name}.eu5"
-    deadline = time.time() + args.timeout
+    p = SAVE_DIR / f"{name}.eu5"
+    deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             st = p.stat()
         except FileNotFoundError:
             st = None
         if st and st.st_mtime >= start - 2 and not p.with_name(p.name + ".tmp").exists():
-            print(f"saved at {date}: {p} ({st.st_size / 1e6:.1f} MB)")
-            return
+            return f"saved at {date}: {p} ({st.st_size / 1e6:.1f} MB)"
         time.sleep(1)
     raise Timeout(f"{p} did not appear")
+
+
+def cmd_save(args, state):
+    print(save_game(args.name, args.timeout, state))
+
+
+# EU5 dates have no leap years
+MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+
+def day_number(year: int, month: int, day: int) -> int:
+    return year * 365 + sum(MONTH_DAYS[:month - 1]) + day - 1
+
+
+DATE_PROBE = (
+    "set_local_variable = { name = agent_y value = current_year }\n"
+    "set_local_variable = { name = agent_m value = current_month }\n"
+    "set_local_variable = { name = agent_d value = current_day }\n"
+    "debug_log = \"AGENT_DATE|[SCOPE.GetLocalVariable('agent_y').GetValue|0]|"
+    "[SCOPE.GetLocalVariable('agent_m').GetValue|0]|[SCOPE.GetLocalVariable('agent_d').GetValue|0]\"\n")
+
+# The pause wish as the game holds it. run-to-stop: a run-to timer fired, so a still game is expected.
+WISH_PROBE = (
+    "if = { limit = { has_global_variable = agent_want_unpause } debug_log = \"AGENT_WISH unpause\" }\n"
+    "if = { limit = { has_global_variable = agent_want_pause } debug_log = \"AGENT_WISH pause\" }\n"
+    "if = { limit = { has_global_variable = agent_pause_armed NOT = { has_global_variable = agent_pause_timer } } "
+    "debug_log = \"AGENT_WISH run-to-stop\" }\n")
+WISH_ORDER = ("run-to-stop", "pause", "unpause")
+
+
+def game_probe(state: dict, timeout: float = 60) -> tuple[str, tuple[int, int, int] | None, str]:
+    """One effect that reads the game date and the pause wish. Returns (date
+    text, (year, month, day) or None, wish). The wish is release when no wish
+    variable is set."""
+    date, out, _ = run_effect(DATE_PROBE + WISH_PROBE, timeout, state)
+    ymd, found = None, set()
+    for line in out:
+        m = re.search(r"AGENT_DATE\|(\d+)\|(\d+)\|(\d+)", line)
+        if m:
+            ymd = tuple(int(part) for part in m.groups())
+        m = re.search(r"AGENT_WISH (\S+)", line)
+        if m:
+            found.add(m.group(1))
+    return date, ymd, next((w for w in WISH_ORDER if w in found), "release")
+
+
+def script_date(state: dict, timeout: float = 60) -> tuple[int, int, int]:
+    """The game date from script (current_year, current_month, current_day)."""
+    ymd = game_probe(state, timeout)[1]
+    if ymd is None:
+        raise GameError("the date read gave no AGENT_DATE line")
+    return ymd
+
+
+def parse_checkpoint(text: str) -> tuple[tuple[int, int, int], str | None]:
+    date, _, name = text.partition(":")
+    found = re.fullmatch(r"(\d{1,4})[-.](\d{1,2})[-.](\d{1,2})", date)
+    if not found:
+        raise GameError(f"a checkpoint is DATE or DATE:SAVE, with DATE like 1342-01-01: {text!r}")
+    return tuple(int(part) for part in found.groups()), name or None
+
+
+def cmd_run_to(args, state):
+    """Runs the game to each checkpoint in turn. A timer variable that expires on the target day makes the bridge
+    pause there (agent_bridge_pause_at), so the stop is exact at any speed and no command polls while the game runs
+    fast. The command then waits for the date to stop at the target, holds the pause and saves when asked.
+    Each step takes the lock on its own, so other commands can run while run-to waits."""
+    checkpoints = sorted(parse_checkpoint(text) for text in args.checkpoints)
+    if args.speed is not None:
+        # A lost speed ack is not an error here: the speed lands without it
+        try:
+            locked_step(lambda st: cmd_speed(argparse.Namespace(speed=args.speed, timeout=20), st))
+        except Timeout:
+            pass
+    for target, name in checkpoints:
+        today = locked_step(script_date)
+        days = day_number(*target) - day_number(*today)
+        label = "{}-{:02d}-{:02d}".format(*target)
+        if days > 0:
+            def arm(st):
+                run_effect("if = { limit = { has_global_variable = agent_pause_timer } remove_global_variable = agent_pause_timer }\n"
+                           f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n"
+                           "set_global_variable = agent_pause_armed", 60, st)
+                set_pause_wish("agent_want_unpause", 60, st)
+                # set_pause_wish disarms; arm again after it
+                run_effect("set_global_variable = agent_pause_armed", 60, st)
+            locked_step(arm)
+            deadline = time.time() + args.timeout
+            last = None
+            while True:
+                time.sleep(args.poll)
+                if time.time() > deadline:
+                    raise Timeout(f"not at {label} after {args.timeout:.0f} s; last read {last}")
+                try:
+                    now = locked_step(lambda st: run_to_poll(st, label))
+                except LockBusy:
+                    # A long command holds the lock; read again at the next poll
+                    continue
+                if day_number(*now) >= day_number(*target) and now == last:
+                    break
+                last = now
+
+        def stop(st):
+            set_pause_wish("agent_want_pause", 60, st)
+            line = f"{label}: paused at " + "{}-{:02d}-{:02d}".format(*script_date(st))
+            if name:
+                line += "; " + save_game(name, 300, st)
+            return line
+        print(locked_step(stop), flush=True)
+
+
+def run_to_poll(state: dict, label: str) -> tuple[int, int, int]:
+    """One date read of run-to. Another command can change the pause wish between
+    the reads; then run-to stops instead of waiting for its timeout."""
+    if state.get("asleep"):
+        raise GameError(f"another pdx-game command released the game while run-to waited for {label}")
+    _, ymd, wish = game_probe(state)
+    if wish not in ("unpause", "run-to-stop"):
+        raise GameError(f"the pause wish changed to {wish} while run-to waited for {label}; "
+                        "another pdx-game command took control")
+    if ymd is None:
+        raise GameError("the date read gave no AGENT_DATE line")
+    return ymd
+
+
+# ---------------------------------------------------------------- stall-watch
+STALL_PID = "stall-watch.pid"
+# Seconds that one stall-watch poll waits for the lock, and for the game's answer
+STALL_LOCK_WAIT = 2.0
+STALL_PROBE_TIMEOUT = 15.0
+
+
+@dataclass(frozen=True)
+class Watch:
+    """What stall-watch knows between polls. Times are time.time() seconds."""
+    date: str | None = None            # the last date read
+    date_since: float = 0.0            # when that date was first read
+    wish: str | None = None            # unpause, pause, run-to-stop, release; None when not known
+    wish_since: float = 0.0
+    busy_since: float | None = None    # first poll of the current run of busy-lock polls
+    skips: int = 0                     # polls that the busy lock skipped
+    stalled: bool = False
+    lock_alert: bool = False
+
+
+def stall_step(w: Watch, now: float, after: float, busy: bool = False,
+               date: str | None = None, wish: str | None = None) -> tuple[Watch, list[str], bool]:
+    """One stall-watch poll, as a pure function.
+
+    busy: the lock was busy, so the poll read nothing. date: the game date, or
+    None when the game gave no answer. wish: the pause wish, or None when not
+    known. Only the unpause wish makes a still date a stall. The stall clock
+    starts at the later of the last date change and the last wish change.
+    Returns (new state, lines to print, True when a line is an alert)."""
+    if busy:
+        since = now if w.busy_since is None else w.busy_since
+        w = replace(w, busy_since=since, skips=w.skips + 1)
+        if not w.lock_alert and now - since >= after:
+            return (replace(w, lock_alert=True),
+                    [f"LOCK-BUSY {now - since:.0f} s: another pdx-game command holds the lock"], True)
+        return w, [], False
+    lines = []
+    if w.lock_alert:
+        lines.append(f"LOCK-FREE after {now - w.busy_since:.0f} s")
+    w = replace(w, busy_since=None, lock_alert=False)
+    if wish is not None and wish != w.wish:
+        w = replace(w, wish=wish, wish_since=now)
+    if date is not None and date != w.date:
+        if w.date is None:
+            lines.append(f"READY date {date}, wish {w.wish}")
+        elif w.stalled:
+            lines.append(f"RESUMED date {date}")
+        return replace(w, date=date, date_since=now, stalled=False), lines, False
+    if w.wish != "unpause":
+        if w.stalled:
+            lines.append(f"CLEARED the wish is now {w.wish}, so a still game is expected")
+            w = replace(w, stalled=False)
+        return w, lines, False
+    stuck = now - max(w.date_since, w.wish_since)
+    if w.stalled or stuck < after:
+        return w, lines, False
+    if date is None:
+        last = f"last date {w.date}" if w.date else "no date read yet"
+        lines.append(f"STALL no answer from the game for {stuck:.0f} s while unpause is wanted ({last})")
+    else:
+        lines.append(f"STALL game date stuck at {date} for {stuck:.0f} s while unpause is wanted")
+    return replace(w, stalled=True), lines, True
+
+
+def claim_single(path: Path):
+    """Take the single-instance pid file. Returns (open file, "") on success, or
+    (None, owner text). The flock ends with the process, so a dead owner
+    leaves no stale claim."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.seek(0)
+        owner = fh.read().strip()
+        fh.close()
+        return None, owner or "owner unknown"
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"pid {os.getpid()}, started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    fh.flush()
+    return fh, ""
+
+
+def free_single(fh) -> None:
+    # Empty the file but keep it: an unlink can let two instances lock two inodes
+    fh.seek(0)
+    fh.truncate()
+    fcntl.flock(fh, fcntl.LOCK_UN)
+    fh.close()
+
+
+def watch_poll(lock_wait: float = STALL_LOCK_WAIT,
+               timeout: float = STALL_PROBE_TIMEOUT) -> tuple[str, str | None, str | None]:
+    """One stall-watch read. Returns (outcome, date, wish). The outcome is busy
+    (the lock stayed busy for lock_wait s), asleep, date, or no-answer.
+    A sleeping bridge stays asleep: the poll does not read the game then."""
+    try:
+        lock = CommandLock(wait=lock_wait).__enter__()
+    except LockBusy:
+        return "busy", None, None
+    try:
+        state = load_state()
+        if state.get("asleep"):
+            return "asleep", None, "release"
+        try:
+            date, _, wish = game_probe(state, timeout)
+            return "date", date, wish
+        except GameError:
+            return "no-answer", None, (state.get("wish") or {}).get("want")
+        finally:
+            save_state(state)
+    finally:
+        lock.__exit__()
+
+
+def cmd_stall_watch(args, state):
+    """Report once when the game date stops while a command wants the game to
+    run. Run it as one background process per machine."""
+    fh, owner = claim_single(STATE_DIR / STALL_PID)
+    if fh is None:
+        print(f"stall-watch already runs ({owner}); this one exits", flush=True)
+        return 0
+
+    def say(text):
+        print(f"{text} [{time.strftime('%H:%M:%S')}]", flush=True)
+
+    # A stop from the task runner ends the loop through the finally block
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    start, polls, w, end = time.time(), 0, Watch(), "stopped"
+    try:
+        require_running()
+        say(f"WATCHING after={args.after:.0f}s poll={args.poll:.0f}s max-duration={args.max_duration:.0f}s "
+            f"exit-on-alert={'yes' if args.exit_on_alert else 'no'} pid={os.getpid()}")
+        while True:
+            if not game_pid():
+                say("GAME-EXITED")
+                end = "game exited"
+                return 0
+            outcome, date, wish = watch_poll()
+            polls += 1
+            w, lines, alert = stall_step(w, time.time(), args.after,
+                                         busy=outcome == "busy", date=date, wish=wish)
+            for line in lines:
+                say(line)
+            if alert and args.exit_on_alert:
+                end = "first alert"
+                return 3
+            if time.time() - start >= args.max_duration:
+                end = "max duration"
+                return 0
+            time.sleep(args.poll)
+    finally:
+        if polls:
+            say(f"WATCH-END {end} after {time.time() - start:.0f} s; {polls} polls, "
+                f"{w.skips} skipped for a busy lock")
+        free_single(fh)
 
 
 def cmd_profile(args, state):
@@ -1054,7 +1459,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, help, timeout=None):
-        p = sub.add_parser(name, help=help)
+        p = sub.add_parser(name, help=help, description=help)
         p.set_defaults(fn=fn)
         if timeout is not None:
             p.add_argument("--timeout", type=float, default=timeout, help="seconds to wait")
@@ -1080,7 +1485,12 @@ def main(argv=None):
                    help="strip text markup and expand STRINGPAIRLIST tooltip bodies (factor breakdowns)")
     add("pause", cmd_pause, "pause the game and keep it paused", timeout=30)
     add("unpause", cmd_pause, "unpause the game and keep it running", timeout=30)
-    add("release", cmd_release, "stop holding pause or unpause; the player controls it", timeout=30)
+    p = add("release", cmd_release, "stop holding pause or unpause; the player controls it. "
+            "The bridge then sleeps until the next command", timeout=30)
+    p.add_argument("--keep-bridge", action="store_true",
+                   help="keep the bridge awake (it polls every 2 s, and the game can stutter)")
+    add("sleep", cmd_release, "the same as release: drop the wishes and put the bridge to sleep", timeout=30)
+    add("wake", cmd_wake, "wake a sleeping bridge now (any command that needs it also does)", timeout=30)
     add("date", cmd_date, "print the game date", timeout=30)
     p = add("speed", cmd_speed, "set the game speed (OnSetGameSpeed value)", timeout=60)
     p.add_argument("speed", type=int)
@@ -1090,6 +1500,17 @@ def main(argv=None):
     p.add_argument("days", type=int)
     p = add("save", cmd_save, "save the game under a name", timeout=300)
     p.add_argument("name")
+    p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there exactly and save when named", timeout=3600)
+    p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="like 1342-01-01 or 1342-01-01:my_save")
+    p.add_argument("--speed", type=int, help="set the game speed first (OnSetGameSpeed value)")
+    p.add_argument("--poll", type=float, default=5, help="seconds between date reads while waiting")
+    p = add("stall-watch", cmd_stall_watch,
+            "report once when the game date stops while unpause is wanted; run one in the background")
+    p.add_argument("--after", type=float, default=60,
+                   help="seconds the date may stay still while unpause is wanted (default 60)")
+    p.add_argument("--poll", type=float, default=10, help="seconds between reads (default 10)")
+    p.add_argument("--max-duration", type=float, default=7200, help="seconds before it exits (default 7200)")
+    p.add_argument("--exit-on-alert", action="store_true", help="exit with code 3 on the first alert")
     p = add("profile", cmd_profile, "start, or stop and dump, the script profiler", timeout=120)
     p.add_argument("action", choices=["start", "stop"])
     p = add("screenshot", cmd_screenshot, "capture the game window; prints the PNG path")
@@ -1100,7 +1521,9 @@ def main(argv=None):
     p.add_argument("location", help="location key, e.g. mainz")
     p = add("zoom", cmd_zoom, "scroll the mouse wheel over the game; positive zooms in")
     p.add_argument("steps", type=int)
-    p = add("gui", cmd_gui, "run GUI data functions, e.g. [OpenLateralView('country_culture')]", timeout=60)
+    p = add("gui", cmd_gui, "run GUI data functions, e.g. [OpenLateralView('country_culture')]. "
+            "It runs actions and does not print return values; for a value use "
+            "effect --decode with debug_log = \"[...]\"", timeout=60)
     p.add_argument("calls", nargs="+", help="one argument per call; the brackets are optional")
     p = add("select", cmd_select, "open the location window of a location", timeout=60)
     p.add_argument("location", help="location key, e.g. paris")
@@ -1110,22 +1533,26 @@ def main(argv=None):
     p.add_argument("--wait", type=float, default=1.0, help="seconds to wait for the tooltip")
 
     args = ap.parse_args(argv)
-    state = load_state()
     try:
-        if args.cmd == "watch":
-            args.fn(args, state)
-        else:
-            with CommandLock():
-                args.fn(args, state)
+        if args.cmd in UNLOCKED:
+            # These commands run long. They take the lock per step and save their own state.
+            return args.fn(args, load_state()) or 0
+        with CommandLock():
+            # Read the state under the lock, so a waiting command sees what the holder wrote
+            state = load_state()
+            try:
+                return args.fn(args, state) or 0
+            finally:
+                save_state(state)
     except Timeout as e:
         print(f"timeout: {e}", file=sys.stderr)
         return 2
     except GameError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    finally:
-        save_state(state)
-    return 0
+
+
+UNLOCKED = {"watch", "run-to", "stall-watch"}
 
 
 if __name__ == "__main__":
