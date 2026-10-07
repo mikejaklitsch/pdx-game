@@ -110,9 +110,13 @@ def test_stall_watch_exits_3_on_first_alert(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "STATE_DIR", tmp_path)
     monkeypatch.setattr(cli, "require_running", lambda: 1)
     monkeypatch.setattr(cli, "game_pid", lambda: 1)
-    monkeypatch.setattr(cli, "watch_poll", lambda: ("date", "same", "unpause"))
+    monkeypatch.setattr(cli, "watch_poll", lambda **kw: ("date", "same", "unpause"))
+    tiers = []
+    monkeypatch.setattr(cli, "request_poll", lambda state, tier: tiers.append(tier))
     args = argparse.Namespace(after=0, poll=0, max_duration=60, exit_on_alert=True)
     assert cli.cmd_stall_watch(args, {}) == 3
+    # It asks for its tier after the first date read, and drops the request at the end
+    assert tiers == [cli.POLL_TIERS[0], None]
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith("WATCHING after=0s")
     assert any(line.startswith("STALL game date stuck at same") for line in out)
@@ -191,3 +195,17 @@ def test_game_probe_parses_date_and_wish(monkeypatch):
 
 def test_main_does_not_hold_the_lock_for_long_commands():
     assert {"run-to", "stall-watch", "watch"} <= cli.UNLOCKED
+
+
+def test_stall_watch_waits_for_the_game(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "STATE_DIR", tmp_path)
+    pids = iter([None, None, None, 1, 1, 1, 1])
+    monkeypatch.setattr(cli, "game_pid", lambda: next(pids, 1))
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "watch_poll", lambda **kw: ("date", "same", "unpause"))
+    monkeypatch.setattr(cli, "request_poll", lambda state, tier: tier)
+    args = argparse.Namespace(after=0, poll=10, max_duration=60, exit_on_alert=True)
+    assert cli.cmd_stall_watch(args, {}) == 3
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("WAITING for the game process")
+    assert out[1].startswith("WATCHING after=0s poll=10s (tier 10 s)")

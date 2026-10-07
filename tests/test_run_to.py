@@ -45,5 +45,6 @@ def test_arm_sets_every_flag_in_one_effect_before_the_unpause(monkeypatch):
     long, short = bodies
     for body in bodies:
         assert body.index("agent_pause_armed") < body.index("set_global_variable = agent_want_unpause")
-    assert f"agent_slow_timer value = yes days = {90 - cli.SLOW_LEAD_DAYS}" in long
-    assert "set_global_variable = { name = agent_slow_timer" not in short
+    assert "agent_pause_timer value = yes days = 90" in long
+    assert "agent_pause_timer value = yes days = 5" in short
+    assert "agent_slow" not in long + short

@@ -107,6 +107,8 @@ RUN_DIR = USER_DIR / "run"
 CMD_FILE = RUN_DIR / "agent_cmd.txt"
 ACK_FILE = RUN_DIR / "agent_ack.txt"
 START_FILE = RUN_DIR / "agent_start.txt"
+# run-to writes its stop marker here; agent_stop_marker runs it once after the run-to pause
+STOP_FILE = RUN_DIR / "agent_stop.txt"
 # The injected lobby widget runs this file first, so its log line proves that the
 # game reloaded the lobby copy.
 LOBBY_MARK_FILE = RUN_DIR / "agent_lobby.txt"
@@ -152,29 +154,58 @@ def oneshot_guard(cid: str) -> str:
 
 # A run-to pause is armed and its timer has run out
 PAUSE_TIMER_FIRED = "And(GetGlobalVariable('agent_pause_armed').IsSet, Not(GetGlobalVariable('agent_pause_timer').IsSet))"
-# A run-to slow-down is armed and its timer has run out (or it has none)
-SLOW_TIMER_FIRED = "And(GetGlobalVariable('agent_slow_armed').IsSet, Not(GetGlobalVariable('agent_slow_timer').IsSet))"
-# Speed 5 has no tick cap, so the GUI sees an expired timer about 23 days late (early game).
-# run-to drops to SLOW_SPEED (capped at 5 days a second) SLOW_LEAD_DAYS before the target,
-# and the pause then lands on the exact day.
-SLOW_SPEED = 4
-SLOW_LEAD_DAYS = 60
 
-BRIDGE_TEXT = f"""# pdx-game bridge. pdx-game injects and repairs this file; do not edit it.
+# The bridge text has a version on its first line. pdx-game rewrites an older or changed bridge, and refuses
+# to replace a newer one: a newer pdx-game wrote it, and an older process would undo it on every command.
+BRIDGE_VERSION = 3
+BRIDGE_VERSION_RE = re.compile(r"pdx-game bridge v(\d+)")
 
-# Runs run/agent_cmd.txt every 2 seconds, also while the game is paused.
+# Poll tiers: seconds between runs of run/agent_cmd.txt. The GUI variable agent_poll selects one; a game
+# with no value polls every DEFAULT_POLL seconds. GUI variables need no script run to change.
+POLL_TIERS = (1, 2, 5, 10, 30, 60)
+DEFAULT_POLL = 2
+POLL_VAR = "agent_poll"
+
+
+def poll_widget(tier: int) -> str:
+    """One poll tier. Only the selected tier is visible, and only a visible widget runs its loop."""
+    shown = f"GetVariableSystem.HasValue('{POLL_VAR}', '{tier}')"
+    if tier == DEFAULT_POLL:
+        shown = f"Or({shown}, Not(GetVariableSystem.Exists('{POLL_VAR}')))"
+    return f"""	widget = {{
+		name = "agent_poll_{tier}"
+		size = {{ 0 0 }}
+		visible_at_creation = no
+		visible = "[{shown}]"
+		state = {{ name = _show on_start = "[PdxGuiWidget.TriggerAnimation('agent_poll_{tier}')]" }}
+		state = {{
+			name = agent_poll_{tier}
+			duration = {tier}
+			on_finish = "[ExecuteConsoleCommand('run agent_cmd.txt')]"
+			next = agent_poll_{tier}
+		}}
+	}}
+"""
+
+
+BRIDGE_TEXT = f"""# pdx-game bridge v{BRIDGE_VERSION}. pdx-game injects and repairs this file; do not edit it.
+
+# Runs run/agent_cmd.txt at the selected poll tier, also while the game is paused.
 # A constant visible = yes never fires _show, so the expression must be bound.
 widget = {{
 	name = "agent_bridge"
 	size = {{ 0 0 }}
 	visible_at_creation = no
 	visible = "{ALWAYS_VISIBLE}"
-	state = {{ name = _show on_start = "[PdxGuiWidget.TriggerAnimation('agent_poll')]" }}
-	state = {{
-		name = agent_poll
-		duration = 2
-		on_finish = "[ExecuteConsoleCommand('run agent_cmd.txt')]"
-		next = agent_poll
+""" + "".join(poll_widget(t) for t in POLL_TIERS) + f"""
+	# run-to: logs the stop marker once, after agent_bridge_pause_at paused the game. run-to waits for this
+	# line, so it reads the date only at the slow poll tier while the game runs.
+	widget = {{
+		name = "agent_stop_marker"
+		size = {{ 0 0 }}
+		visible_at_creation = no
+		visible = "[And({PAUSE_TIMER_FIRED}, IsGameUserPaused)]"
+		state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_stop.txt')]" }}
 	}}
 }}
 
@@ -196,8 +227,9 @@ widget = {{
 	state = {{ name = _show on_start = "[OnPause]" }}
 }}
 
-# run-to: pauses on the day the timer variable expires. The game expires it on its
-# daily tick, so the pause lands on the exact day, however fast the game runs.
+# run-to: pauses when the timer variable expires. The game expires it on its daily
+# tick. Speed 5 has no tick cap, so there the GUI sees it some days late; run-to
+# never slows down for an exact day. --speed 4 (5 days a second) stops on the day.
 widget = {{
 	name = "agent_bridge_pause_at"
 	size = {{ 0 0 }}
@@ -205,23 +237,13 @@ widget = {{
 	visible = "[And({PAUSE_TIMER_FIRED}, Not(IsGameUserPaused))]"
 	state = {{ name = _show on_start = "[OnPause]" }}
 }}
-
-# run-to: drops speed 5 to {SLOW_SPEED} when the slow-down timer expires. It shows only at speed 5, so it sets
-# the speed once and hides.
-widget = {{
-	name = "agent_bridge_slow_at"
-	size = {{ 0 0 }}
-	visible_at_creation = no
-	visible = "[And({SLOW_TIMER_FIRED}, IsGameSpeedEqualOrGreaterThan('(int32)5'))]"
-	state = {{ name = _show on_start = "[OnSetGameSpeed('(int32){SLOW_SPEED}')]" }}
-}}
 """
 
-REGISTRY_TEXT = """gui/agent_bridge.gui = agent_bridge
+REGISTRY_TEXT = f"""# pdx-game bridge v{BRIDGE_VERSION}
+gui/agent_bridge.gui = agent_bridge
 gui/agent_bridge.gui = agent_bridge_pause
 gui/agent_bridge.gui = agent_bridge_unpause
 gui/agent_bridge.gui = agent_bridge_pause_at
-gui/agent_bridge.gui = agent_bridge_slow_at
 gui/agent_bridge_cmd.gui = agent_bridge_cmd
 """
 
@@ -251,12 +273,19 @@ widget = {{
 
 # The single-player Start button's calls. They need the lobby window's data
 # context, so they run from a widget inside a copy of the vanilla lobby file.
-# ControlSelected takes the preselected country; `observe` follows in game.
+# ControlSelected takes the preselected country (launch: -play=FRA); `observe` follows in game.
 LOBBY_START_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.Vars.Clear('tab')]",
                      "[LobbyView.ControlSelected]", "[GameLobby.Ready]"]
+# A save from -continuelastsave opens the lobby with no country selected, so ControlSelected and Ready
+# start nothing. The Observe button (ToggleObserve) selects observer mode; then the calls of the Start
+# button itself, which end with StartLobbyGame (2026-10-07: without it the observer lobby stayed open).
+# The game starts in observer mode, and a console `observe` afterwards would turn it off again.
+LOBBY_OBSERVE_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.ToggleObserve]",
+                       "[GameLobby.Vars.Clear('tab')]", "[LobbyView.ControlSelected]", "[GameLobby.Ready]",
+                       "[StartLobbyGame]"]
 
 
-def lobby_start_text() -> str:
+def lobby_start_text(calls: list[str] = LOBBY_START_CALLS) -> str:
     """A copy of the vanilla lobby file with a widget that presses Start. Its
     first call runs agent_lobby.txt, whose log line proves the reload."""
     vanilla = (GAME_DIR / LOBBY_GUI).read_text(encoding="utf-8-sig")
@@ -264,10 +293,10 @@ def lobby_start_text() -> str:
         raise GameError(f"the Start button anchor is not unique in vanilla {LOBBY_GUI}; "
                         "a patch changed the file")
     states = []
-    for i, call in enumerate(["[ExecuteConsoleCommandsForced('run agent_lobby.txt')]"] + LOBBY_START_CALLS):
+    for i, call in enumerate(["[ExecuteConsoleCommandsForced('run agent_lobby.txt')]"] + calls):
         name = "_show" if i == 0 else f"agent_s{i}"
         nxt = (f"\n\t\t\t\tduration = 0.2\n\t\t\t\tnext = agent_s{i + 1}"
-               if i < len(LOBBY_START_CALLS) else "")
+               if i < len(calls) else "")
         states.append(f'\t\t\tstate = {{\n\t\t\t\tname = {name}\n'
                       f'\t\t\t\ton_start = "{call}"{nxt}\n\t\t\t}}\n')
     widget = ('\t\twidget = {\n\t\t\tname = "agent_lobby_start"\n\t\t\tsize = { 0 0 }\n'
@@ -447,6 +476,12 @@ def bridge_target(state: dict, requested: str | None = None) -> Path:
     return mods[0]
 
 
+def bridge_version(text: str | None) -> int:
+    """The version on a bridge file's first line; 0 for a missing file or a bridge from before versions."""
+    m = BRIDGE_VERSION_RE.search((text or "").lstrip("﻿").split("\n", 1)[0])
+    return int(m.group(1)) if m else 0
+
+
 def ensure_bridge(state: dict, requested: str | None = None) -> list[str]:
     """Write any missing or changed bridge file. Returns the repaired paths."""
     target = bridge_target(state, requested)
@@ -454,6 +489,10 @@ def ensure_bridge(state: dict, requested: str | None = None) -> list[str]:
     if old and old != target.name:
         remove_bridge_files(USER_DIR / "mod" / old)
     state["target"] = target.name
+    found = bridge_version(read_text(target / BRIDGE_GUI))
+    if found > BRIDGE_VERSION:
+        raise GameError(f"the bridge in mod '{target.name}' is v{found}, newer than this pdx-game (v{BRIDGE_VERSION}). "
+                        "A newer pdx-game wrote it; update this one, or stop the process that runs the old version")
     repaired = []
     for rel, text in ((BRIDGE_GUI, BRIDGE_TEXT), (REGISTRY, REGISTRY_TEXT)):
         path = target / rel
@@ -463,8 +502,9 @@ def ensure_bridge(state: dict, requested: str | None = None) -> list[str]:
     if not (target / CMD_GUI).exists():
         write_bom(target / CMD_GUI, CMD_IDLE_TEXT)
         repaired.append(CMD_GUI)
-    if read_text(CMD_FILE) is None:
-        write_bom(CMD_FILE, NOOP_TEXT)
+    for run_file in (CMD_FILE, STOP_FILE):
+        if read_text(run_file) is None:
+            write_bom(run_file, NOOP_TEXT)
     state.pop("asleep", None)
     return repaired
 
@@ -546,6 +586,56 @@ class LogTail:
         return self.text
 
 
+class LogScan:
+    """Looks for one token in what a log gains, without keeping the text. A long wait on debug.log would
+    otherwise hold every line the game writes."""
+
+    CHUNK = 1 << 20
+
+    def __init__(self, path: Path, token: str):
+        self.path, self.token = path, token.encode()
+        self.head = self._head()
+        self.offset = self._size()
+        self.carry = b""
+        self.seen = False
+
+    def _size(self) -> int:
+        try:
+            return self.path.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def _head(self) -> bytes:
+        try:
+            with open(self.path, "rb") as f:
+                return f.read(64)
+        except FileNotFoundError:
+            return b""
+
+    def found(self) -> bool:
+        if self.seen:
+            return True
+        head = self._head()
+        if head != self.head or self._size() < self.offset:
+            # A new game session started the log again
+            self.offset, self.head, self.carry = 0, head, b""
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                while not self.seen:
+                    data = f.read(self.CHUNK)
+                    if not data:
+                        break
+                    self.offset += len(data)
+                    data = self.carry + data
+                    self.seen = self.token in data
+                    # Keep the end, so a token cut between two reads is still found
+                    self.carry = data[-len(self.token):]
+        except FileNotFoundError:
+            pass
+        return self.seen
+
+
 LOG_PREFIX = re.compile(r"^\[[\d:]+\]\[[^\]]+\]: ")
 
 
@@ -598,7 +688,7 @@ def new_id() -> str:
 # Variables that pdx-game sets or reads in script. The GUI reads and the
 # localization reads do not count for the engine.
 BRIDGE_GLOBALS = ("agent_want_pause", "agent_want_unpause", "agent_pause_armed",
-                  "agent_pause_timer", "agent_slow_armed", "agent_slow_timer", "agent_gui_location")
+                  "agent_pause_timer", "agent_gui_location")
 BRIDGE_LOCALS = ("agent_y", "agent_m", "agent_d")
 
 # The engine warns in error.log about a variable that its script only reads or
@@ -652,6 +742,8 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
     if woke:
         # The poll runs the command as soon as the game reloads the bridge
         timeout += WAKE_GRACE
+    # The command runs at a coming poll; a slow tier makes that wait longer
+    timeout += poll_wait(state)
     cid = new_id()
     token = f"AGENT_ACK {cid} "
     inner = "\n".join("\t" + ln for ln in body.strip("\n").splitlines())
@@ -801,6 +893,73 @@ def run_gui_calls(calls: list[str], timeout: float, state: dict) -> tuple[str, l
     errors = [ln for ln in etail.poll().splitlines()
               if "agent_bridge_cmd.gui" in ln or "pdx_data_factory" in ln or "pdx_data_callstack" in ln]
     return date, errors
+
+
+# ---------------------------------------------------------------- poll tier
+# state["poll"] = {"base": tier, "requests": {pid: tier}, "applied": tier}. The base is what an agent set
+# with `poll`. A long command (run-to, stall-watch) adds a request for its own run, and the game polls at
+# the fastest request; with no request it polls at the base. "applied" is what the game was last told.
+
+def tier_at_most(seconds: float) -> int:
+    """The slowest poll tier that is not slower than seconds."""
+    return max([t for t in POLL_TIERS if t <= seconds] or [POLL_TIERS[0]])
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def effective_poll(state: dict) -> int:
+    """The tier the game should poll at. Drops the requests of processes that ended."""
+    poll = state.setdefault("poll", {})
+    requests = {p: t for p, t in poll.get("requests", {}).items() if pid_alive(int(p))}
+    poll["requests"] = requests
+    return min(requests.values()) if requests else poll.get("base", DEFAULT_POLL)
+
+
+def apply_poll(state: dict, timeout: float = 60) -> int:
+    """Tell the game the effective tier when it changed. A GUI variable needs no script run."""
+    tier = effective_poll(state)
+    poll = state["poll"]
+    if poll.get("applied", DEFAULT_POLL) != tier:
+        run_gui_calls([f"[GetVariableSystem.Set('{POLL_VAR}', '{tier}')]"], timeout, state)
+        poll["applied"] = tier
+    return tier
+
+
+def request_poll(state: dict, tier: int | None) -> int:
+    """Add this process's request (None drops it) and apply the result."""
+    requests = state.setdefault("poll", {}).setdefault("requests", {})
+    if tier is None:
+        requests.pop(str(os.getpid()), None)
+    else:
+        requests[str(os.getpid())] = tier
+    return apply_poll(state)
+
+
+def poll_wait(state: dict) -> int:
+    """Seconds a command can wait for its poll at the tier the game was last told. Two intervals: a poll
+    right after the write can still read the old file (seen at tier 10 on 2026-10-07), so the next one runs it."""
+    return 2 * state.get("poll", {}).get("applied", DEFAULT_POLL)
+
+
+def cmd_poll(args, state):
+    poll = state.setdefault("poll", {})
+    if args.tier is not None:
+        if args.tier not in POLL_TIERS:
+            raise GameError(f"the poll tier must be one of {', '.join(map(str, POLL_TIERS))} seconds")
+        poll["base"] = args.tier
+        apply_poll(state)
+    tier = effective_poll(state)
+    others = ", ".join(f"pid {p}: {t} s" for p, t in poll["requests"].items())
+    print(f"poll every {tier} s (base {poll.get('base', DEFAULT_POLL)} s"
+          + (f"; requests {others}" if others else "") + ")")
 
 
 # ---------------------------------------------------------------- screenshot
@@ -1284,9 +1443,13 @@ def cmd_load(args, state):
     print(f"loading {save.name} ({save.stat().st_size / 1e6:.0f} MB) with bridge in mod '{state['target']}'",
           flush=True)
     start_game(LAUNCH_ARGS + ["-continuelastsave"], args.timeout, state)
+    # -continuelastsave opens the lobby on the save with no country selected. With --observe the lobby's
+    # Observe button picks observer mode before Start; without it, Start takes the save's preselected country.
+    press_lobby_start(state, LOBBY_OBSERVE_CALLS if args.observe else LOBBY_START_CALLS)
+    # The game runs at the default speed 3 once the lobby closes; hold it before anything else
+    set_pause_wish("agent_want_pause", 30, state)
     if args.observe:
-        run_console(["observe"], 60, state)
-        print("entered observer mode", flush=True)
+        print("entered observer mode (lobby Observe)", flush=True)
     # The engine repeats its variable warnings after every command that follows; silence them first.
     quiet_warnings(state)
     set_pause_wish("agent_want_pause", 30, state)
@@ -1311,7 +1474,11 @@ def cmd_status(args, state):
             target = bridge_target(state)
             ok = all(read_text(target / r) == "\ufeff" + t
                      for r, t in ((BRIDGE_GUI, BRIDGE_TEXT), (REGISTRY, REGISTRY_TEXT)))
-            print(f"bridge: {'present' if ok else 'missing or changed'} in mod '{target.name}'")
+            found = bridge_version(read_text(target / BRIDGE_GUI))
+            print(f"bridge: {'present' if ok else 'missing or changed'} in mod '{target.name}' "
+                  f"(file v{found}, this pdx-game v{BRIDGE_VERSION})")
+            print(f"poll: every {effective_poll(state)} s, the game was last told "
+                  f"{state['poll'].get('applied', DEFAULT_POLL)} s")
         except GameError as e:
             print(f"bridge: {e}")
     wish = state.get("wish")
@@ -1405,6 +1572,9 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
     launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
     launches.append(time.time())
     state["launches"] = launches
+    # A new game has no agent_poll GUI variable, so it polls at the default tier. The base goes back to the
+    # default too; the requests of running commands stay and apply at their next step.
+    state["poll"] = {"requests": state.get("poll", {}).get("requests", {})}
     save_state(state)
     t0 = time.time()
     print(f"launched with {' '.join(argv)}; waiting for the bridge", flush=True)
@@ -1417,6 +1587,25 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
     date = parse_ack(text, token)
     print(f"bridge up after {time.time() - t0:.0f} s, date {date}", flush=True)
     return date
+
+
+def press_lobby_start(state: dict, calls: list[str] = LOBBY_START_CALLS) -> None:
+    """Press the single-player Start button through a copy of the lobby file, and wait for the
+    lobby-closed ack. A new game (-play) and a loaded save (-continuelastsave) both open the lobby."""
+    lobby = bridge_target(state) / LOBBY_GUI
+    t1 = time.time()
+    lobby_text = lobby_start_text(calls)
+    lid = new_id()
+    write_bom(LOBBY_MARK_FILE, f'debug_log = "AGENT_LOBBY {lid} {PADDING}"\n')
+    ltail = LogTail(DEBUG_LOG)
+    write_bom(lobby, lobby_text)
+    try:
+        wait_for_lobby_reload(ltail, f"AGENT_LOBBY {lid} ", lobby, lobby_text)
+        run_oneshot(lobby_closed_ack_text, 120, state, ack_file=LOBBY_ACK_FILE)
+    finally:
+        lobby.unlink(missing_ok=True)
+        write_bom(LOBBY_MARK_FILE, NOOP_TEXT)
+    print(f"lobby closed after {time.time() - t1:.0f} s", flush=True)
 
 
 def cmd_launch(args, state):
@@ -1444,30 +1633,15 @@ def cmd_launch(args, state):
         if not args.running:
             print("WARNING: pause does not hold under -observe; the game keeps running")
         return
-    lobby = bridge_target(state) / LOBBY_GUI
-    t1 = time.time()
-    lobby_text = lobby_start_text()
-    lid = new_id()
-    write_bom(LOBBY_MARK_FILE, f'debug_log = "AGENT_LOBBY {lid} {PADDING}"\n')
-    ltail = LogTail(DEBUG_LOG)
-    write_bom(lobby, lobby_text)
-    try:
-        wait_for_lobby_reload(ltail, f"AGENT_LOBBY {lid} ", lobby, lobby_text)
-        run_oneshot(lobby_closed_ack_text, 120, state, ack_file=LOBBY_ACK_FILE)
-    finally:
-        lobby.unlink(missing_ok=True)
-        write_bom(LOBBY_MARK_FILE, NOOP_TEXT)
-    print(f"lobby closed after {time.time() - t1:.0f} s", flush=True)
+    press_lobby_start(state)
     # The game runs at the default speed 3 once the lobby closes; hold it before anything else
     set_pause_wish("agent_want_pause", 30, state)
     run_console(["observe"], 60, state)
     print("entered observer mode", flush=True)
     # The engine repeats its variable warnings after every command that follows; silence them first.
     quiet_warnings(state)
-    # The speed goes first, so the game never runs at the default speed 3. The one-day start run
-    # goes at most at SLOW_SPEED: at speed 5 the pause would land weeks late.
-    first = args.speed if args.running else min(args.speed, SLOW_SPEED)
-    run_gui_calls([f"[OnSetGameSpeed('(int32){first}')]"], 30, state)
+    # The speed goes first, so the game never runs at the default speed 3
+    run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], 30, state)
     # The date is frozen in the lobby too, so only a moving date proves the start.
     start = script_date(state)
     if args.running:
@@ -1606,7 +1780,7 @@ def cmd_quiet(args, state):
 
 
 DISARM = "".join(f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
-                 for v in ("agent_pause_armed", "agent_slow_armed"))
+                 for v in ("agent_pause_armed",))
 
 
 def set_pause_wish(want: str, timeout: float, state: dict):
@@ -1915,61 +2089,77 @@ def resolve_checkpoints(texts: list[str], start: tuple[int, int, int]) -> list[t
 
 def cmd_run_to(args, state):
     """Runs the game to each checkpoint in turn. A timer variable that expires on the target day makes the bridge
-    pause there (agent_bridge_pause_at), so the stop is exact at any speed and no command polls while the game runs
-    fast. The command then waits for the date to stop at the target, holds the pause and saves when asked.
-    Each step takes the lock on its own, so other commands can run while run-to waits."""
-    start = locked_step(script_date)
-    checkpoints = resolve_checkpoints(args.checkpoints, start)
-    for i, (target, name) in enumerate(checkpoints):
-        today = start if i == 0 else locked_step(script_date)
-        days = day_number(*target) - day_number(*today)
-        label = "{}-{:02d}-{:02d}".format(*target)
-        if days > 0:
-            # Each checkpoint sets the speed again: the slow-down before the last one left SLOW_SPEED.
-            # A run inside the slow-down lead goes at SLOW_SPEED from the start: at speed 5 the GUI
-            # reacts too late for any timer inside it. A lost speed ack is not an error: the speed lands.
-            if args.speed is not None:
-                speed = args.speed if days > SLOW_LEAD_DAYS else min(args.speed, SLOW_SPEED)
-                try:
-                    locked_step(lambda st: cmd_speed(argparse.Namespace(speed=speed, timeout=20), st))
-                except Timeout:
-                    pass
-            locked_step(lambda st: arm_run_to(days, st))
-            deadline = time.time() + args.timeout
-            last = None
-            while True:
-                time.sleep(args.poll)
-                if time.time() > deadline:
-                    raise Timeout(f"not at {label} after {args.timeout:.0f} s; last read {last}")
-                try:
-                    now = locked_step(lambda st: run_to_poll(st, label))
-                except LockBusy:
-                    # A long command holds the lock; read again at the next poll
-                    continue
-                if day_number(*now) >= day_number(*target) and now == last:
-                    break
-                last = now
+    pause there (agent_bridge_pause_at). At speed 5 the pause lands some days late; the stop line prints the real
+    date. The bridge then logs the stop marker (agent_stop_marker), and run-to holds the pause and saves when asked.
+    While the game runs, run-to asks for its slow poll tier and reads the date only every --poll seconds, to see
+    that no other command took control. Each step takes the lock on its own, so other commands run between steps."""
+    slow = tier_at_most(args.poll)
+    try:
+        start = locked_step(lambda st: (request_poll(st, DEFAULT_POLL), script_date(st))[1])
+        checkpoints = resolve_checkpoints(args.checkpoints, start)
+        for i, (target, name) in enumerate(checkpoints):
+            today = start if i == 0 else locked_step(script_date)
+            days = day_number(*target) - day_number(*today)
+            label = "{}-{:02d}-{:02d}".format(*target)
+            if days > 0:
+                run_leg(args, days, target, label, slow)
 
-        def stop(st):
-            set_pause_wish("agent_want_pause", 60, st)
-            line = f"{label}: paused at " + "{}-{:02d}-{:02d}".format(*script_date(st))
-            if name:
-                line += "; " + save_game(name, 300, st, args.purpose, "run-to")
-            return line
-        print(locked_step(stop), flush=True)
+            def stop(st):
+                request_poll(st, DEFAULT_POLL)
+                set_pause_wish("agent_want_pause", 60, st)
+                line = f"{label}: paused at " + "{}-{:02d}-{:02d}".format(*script_date(st))
+                if name:
+                    line += "; " + save_game(name, 300, st, args.purpose, "run-to")
+                return line
+            print(locked_step(stop), flush=True)
+    finally:
+        locked_step(lambda st: request_poll(st, None))
+
+
+def run_leg(args, days: int, target: tuple[int, int, int], label: str, slow: int) -> None:
+    """Run the game to one checkpoint. Returns when the stop marker shows, or when two date reads in a row
+    stand at or after the target (a missed marker)."""
+    # Each checkpoint sets the speed again, in case the player changed it. A lost speed ack is not an error:
+    # the speed lands.
+    if args.speed is not None:
+        try:
+            locked_step(lambda st: cmd_speed(argparse.Namespace(speed=args.speed, timeout=20), st))
+        except Timeout:
+            pass
+    cid = new_id()
+    token = f"AGENT_STOP {cid} "
+    write_bom(STOP_FILE, f'debug_log = "{token}[GetDateString] {PADDING}"\n')
+    marker = LogScan(DEBUG_LOG, token)
+    try:
+        locked_step(lambda st: (arm_run_to(days, st), request_poll(st, slow)))
+        deadline = time.time() + args.timeout
+        next_read, last = time.time() + args.poll, None
+        while not marker.found():
+            time.sleep(1)
+            if time.time() > deadline:
+                raise Timeout(f"not at {label} after {args.timeout:.0f} s; last read {last}")
+            if time.time() < next_read:
+                continue
+            try:
+                now = locked_step(lambda st: run_to_poll(st, label))
+            except LockBusy:
+                # A long command holds the lock; read again at the next poll
+                continue
+            if day_number(*now) >= day_number(*target) and now == last:
+                break
+            last, next_read = now, time.time() + args.poll
+    finally:
+        write_bom(STOP_FILE, NOOP_TEXT)
 
 
 def arm_run_to(days: int, state: dict) -> None:
-    """Unpause with the run-to timer set: the bridge presses pause when the timer expires, days days later.
-    The slow-down timer expires SLOW_LEAD_DAYS earlier; a shorter run slows down at once."""
-    slow = (f"set_global_variable = {{ name = agent_slow_timer value = yes days = {days - SLOW_LEAD_DAYS} }}\n"
-            if days > SLOW_LEAD_DAYS else "")
+    """Unpause with the run-to timer set: the bridge presses pause when the timer expires, days days later."""
     # One effect: the flags must be set before the unpause. Set one bridge round trip later, they come
     # after a short timer has already expired, and the pause lands days late.
     run_effect("".join(f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
-                       for v in ("agent_pause_timer", "agent_slow_timer", "agent_want_pause"))
-               + f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n" + slow
-               + "set_global_variable = agent_slow_armed\nset_global_variable = agent_pause_armed\n"
+                       for v in ("agent_pause_timer", "agent_want_pause"))
+               + f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n"
+               "set_global_variable = agent_pause_armed\n"
                "set_global_variable = agent_want_unpause", 60, state)
     record_wish(state, "unpause")
 
@@ -2118,16 +2308,38 @@ def cmd_stall_watch(args, state):
     # A stop from the task runner ends the loop through the finally block
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     start, polls, w, end = time.time(), 0, Watch(), "stopped"
+    tier = tier_at_most(args.poll)
+    requested = False
     try:
-        require_running()
-        say(f"WATCHING after={args.after:.0f}s poll={args.poll:.0f}s max-duration={args.max_duration:.0f}s "
+        # Started together with launch, it waits for the game process instead of failing
+        if not game_pid():
+            say("WAITING for the game process")
+            while not game_pid():
+                if time.time() - start >= args.max_duration:
+                    end = "max duration"
+                    return 0
+                time.sleep(5)
+        say(f"WATCHING after={args.after:.0f}s poll={args.poll:.0f}s (tier {tier} s) "
+            f"max-duration={args.max_duration:.0f}s "
             f"exit-on-alert={'yes' if args.exit_on_alert else 'no'} pid={os.getpid()}")
         while True:
             if not game_pid():
                 say("GAME-EXITED")
                 end = "game exited"
                 return 0
-            outcome, date, wish = watch_poll()
+            outcome, date, wish = watch_poll(timeout=max(STALL_PROBE_TIMEOUT, tier + 10))
+            if outcome == "date" and not requested:
+                # Ask for this watch's tier only once the bridge answers: a launch may still be in the lobby
+                try:
+                    with CommandLock(wait=STALL_LOCK_WAIT):
+                        st = load_state()
+                        try:
+                            request_poll(st, tier)
+                            requested = True
+                        finally:
+                            save_state(st)
+                except GameError:
+                    pass
             polls += 1
             w, lines, alert = stall_step(w, time.time(), args.after,
                                          busy=outcome == "busy", date=date, wish=wish)
@@ -2144,6 +2356,11 @@ def cmd_stall_watch(args, state):
         if polls:
             say(f"WATCH-END {end} after {time.time() - start:.0f} s; {polls} polls, "
                 f"{w.skips} skipped for a busy lock")
+        if requested and game_pid():
+            try:
+                locked_step(lambda st: request_poll(st, None))
+            except GameError:
+                pass
         free_single(fh)
 
 
@@ -2294,10 +2511,14 @@ def main(argv=None):
     p = add("release", cmd_release, "stop holding pause or unpause; the player controls it. "
             "The bridge then sleeps until the next command", timeout=30)
     p.add_argument("--keep-bridge", action="store_true",
-                   help="keep the bridge awake (it polls every 2 s, and the game can stutter)")
+                   help="keep the bridge awake (it polls at its tier, and the game can stutter)")
     add("sleep", cmd_release, "the same as release: drop the wishes and put the bridge to sleep", timeout=30)
     add("wake", cmd_wake, "wake a sleeping bridge now (any command that needs it also does)", timeout=30)
     add("date", cmd_date, "print the game date", timeout=30)
+    p = add("poll", cmd_poll, "show or set how often the bridge runs its command file (seconds); "
+            "run-to and stall-watch ask for their own tier while they run", timeout=60)
+    p.add_argument("tier", type=int, nargs="?", choices=POLL_TIERS,
+                   help=f"seconds between polls; one of {', '.join(map(str, POLL_TIERS))} (default {DEFAULT_POLL})")
     p = add("speed", cmd_speed, "set the game speed (OnSetGameSpeed value)", timeout=60)
     p.add_argument("speed", type=int)
     p = add("console", cmd_console, "run console commands", timeout=60)
@@ -2322,12 +2543,14 @@ def main(argv=None):
     q = svs.add_parser("prune", help="send the saves marked delete to the Recycle Bin (needs --approved)")
     q.set_defaults(fn=cmd_saves_prune)
     q.add_argument("--approved", action="store_true", help="the user approved this prune")
-    p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there exactly and save when named", timeout=3600)
+    p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there and save when named", timeout=3600)
     p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="a date like 1342-01-01, or a span like +30d, +6m or +2y that counts from the "
                    "checkpoint before it (the first from today); :NAME saves there")
     p.add_argument("--speed", type=int, default=5,
                    help="set the game speed first (OnSetGameSpeed value); default 5, the fastest")
-    p.add_argument("--poll", type=float, default=5, help="seconds between date reads while waiting")
+    p.add_argument("--poll", type=float, default=30,
+                   help="seconds between date reads while the game runs (default 30); run-to asks for the "
+                   "slowest poll tier not above it, and the stop marker ends a leg at once")
     p.add_argument("--purpose", default="", help="recorded with each checkpoint save in the save manifest")
     p = add("stall-watch", cmd_stall_watch,
             "report once when the game date stops while unpause is wanted; run one in the background")

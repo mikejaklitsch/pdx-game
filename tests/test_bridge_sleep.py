@@ -59,7 +59,8 @@ def test_next_command_wakes_the_bridge_with_extra_time(sandbox, monkeypatch, cap
     monkeypatch.setattr(cli, "LogTail", lambda path: type("T", (), {"poll": lambda self: ""})())
     date, _, _ = cli.run_effect("", 30, state)
     assert date == "1 May, 1340"
-    assert seen["timeout"] == 30 + cli.WAKE_GRACE
+    # The wake grace, plus two poll intervals at the tier the game was last told
+    assert seen["timeout"] == 30 + cli.WAKE_GRACE + 2 * cli.DEFAULT_POLL
     assert cli.BRIDGE_GUI in bridge_files(sandbox)
     assert "asleep" not in state
     assert "woke the sleeping bridge" in capsys.readouterr().err

@@ -9,7 +9,8 @@ EU5 has no remote-control API. pdx-game uses two file channels that the game
 already watches:
 
 1. A small "bridge" GUI file inside one of your local mods. Its widgets poll a
-   command file every 2 seconds and press pause or unpause on request.
+   command file (every 2 seconds by default, see [Poll tiers](#poll-tiers)) and
+   press pause or unpause on request.
 2. `run/agent_cmd.txt` in the EU5 user folder. The `run` console command
    executes it as an effect file.
 
@@ -68,9 +69,9 @@ terminal. It puts the bridge back every 2 seconds.
 | Command | What it does |
 |---|---|
 | `status` | Game process, bridge state, launch history |
-| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. It sets speed 5 (`--speed N` for another) before the first unpause, so the game never runs at the default speed 3. The run-to timer then pauses it on the next day (2 April 1337). `--running` leaves it unpaused |
+| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. It sets speed 5 (`--speed N` for another) before the first unpause, so the game never runs at the default speed 3. A one-day run-to timer then pauses it once the date moves; at speed 5 that is some days after 1 April 1337. `--running` leaves it unpaused |
 | `launch --approved --playset <name>` | The same launch, but it first pushes the current playset and `continue_game.json` (see `playset push`) and makes `<name>` active |
-| `load <save> --approved [--playset <name>] [--no-observe] [--speed N]` | Start the game on an existing save in `save games` (`-continuelastsave`), enter observer mode (unless `--no-observe`) and pause it. It writes `continue_game.json` to point at the save. `--playset` pushes the current playset first. Default `--timeout` is 1800 s, for large saves |
+| `load <save> --approved [--playset <name>] [--no-observe] [--speed N]` | Start the game on an existing save in `save games` (`-continuelastsave`), press Observe and Start in the lobby that the save opens (the lobby copy of `launch`; the save has no preselected country, so `--no-observe` needs one), which enters observer mode (unless `--no-observe`) and pause it. It writes `continue_game.json` to point at the save. `--playset` pushes the current playset first. Default `--timeout` is 1800 s, for large saves |
 | `playset list` | Print each playset with its enabled mods (metadata names) and DLC ids; `*` marks the active one |
 | `playset activate <name>` | Make one playset the only active one |
 | `playset push` / `playset pop` | Save the active playset name and `continue_game.json` on a stack in the pdx-game state, or restore the newest entry byte for byte |
@@ -84,11 +85,12 @@ terminal. It puts the bridge back every 2 seconds.
 | `wake` | Wake a sleeping bridge now. Every command that needs the bridge also wakes it |
 | `speed N` | Set the game speed |
 | `date` | Print the game date |
+| `poll [N]` | Show the poll tier, or set the base tier to N seconds (1, 2, 5, 10, 30 or 60). See [Poll tiers](#poll-tiers) |
 | `save <name> [--purpose TEXT] [--keep]` | Save the game, wait until the file is written, and record it in the save manifest (`~/.local/state/pdx-game/test_saves.tsv`) as delete, or keep with `--keep`. `run-to` records its checkpoint saves the same way (`--purpose`) |
 | `saves [list] [--status S]` | Print the saves that pdx-game wrote: status, size, game date, purpose, and the totals. A file that no longer exists shows as `gone` |
 | `saves keep\|delete\|review NAME... [--reason R]` | Change the status of saves in the manifest. Names outside the manifest are refused |
 | `saves prune [--approved]` | Without `--approved`, list the saves marked delete and their total. With it, send them to the Windows Recycle Bin and drop their rows. It never touches a save outside the manifest. `launch` and `load` warn when the save folder passes 20 GB |
-| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause on that exact day and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so even a one-day run stops on time. Speed 5 has no tick cap, and there the pause lands about one day late, so a second timer drops the game to speed 4 for the last 60 days, and a run of 60 days or less goes at speed 4 from the start. Each checkpoint sets speed 5 again. The stop is exact; the command reads the date from script (`current_year`/`current_month`/`current_day`) only to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
+| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause there and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so the timer always starts before the first day passes. run-to never slows down to hit an exact day. Speed 5 has no tick cap, so there the GUI sees the expired timer late and the pause lands some days after the target; the stop line prints the real date. For an exact day, pass `--speed 4` (capped at 5 days a second) for that run. Each checkpoint sets the speed again. After the pause, a bridge widget runs `run/agent_stop.txt` once, and its log line ends the wait at once. While the game runs, run-to reads the date only every `--poll` seconds (default 30), to see that no other command took control; two reads at or after the target also end the wait if the marker is missed. The command reads the date from script (`current_year`/`current_month`/`current_day`) to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
 | `stall-watch` | Report once when the game date stops while unpause is wanted. See [Stall watch](#stall-watch) |
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
 | `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path |
@@ -126,13 +128,17 @@ its output, so other sessions get no messages.
 pdx-game stall-watch --exit-on-alert     # Claude Code: run_in_background
 ```
 
-It reads the game date and the pause wish every `--poll` seconds (default 10).
+It reads the game date and the pause wish every `--poll` seconds (default 10),
+and asks for the slowest poll tier not above `--poll` after its first read.
+Started before the game runs, it prints `WAITING for the game process` and
+waits, so one background script can start it together with `launch`.
 Only the `unpause` wish makes a still date a stall. After `pause`, `release` or
 a run-to stop, a still game is expected. It prints one line for each change,
 never one line for each read:
 
 | Line | Meaning |
 |---|---|
+| `WAITING for the game process` | No game process yet; it checks every 5 s |
 | `WATCHING ...` | The settings, at start |
 | `READY date D, wish W` | The first read worked |
 | `STALL game date stuck at D for N s while unpause is wanted` | Alert. The date did not move for `--after` seconds (default 60) |
@@ -151,9 +157,37 @@ never one line for each read:
   exits with code 0.
 - A sleeping bridge stays asleep: stall-watch does not wake it.
 
+## Poll tiers
+
+The bridge runs `run agent_cmd.txt` at one poll tier: every 1, 2, 5, 10, 30
+or 60 seconds. Each run makes the engine revalidate script, which writes about
+3,600 lines to `debug.log` (most of them "Adding trigger after
+PostInitAndValidate"). At 2 seconds that is about 100,000 lines a minute.
+
+- One widget per tier sits inside the `agent_bridge` widget. The GUI variable
+  `agent_poll` selects the tier, so a change needs no script run and no game
+  restart. Only the visible widget loops; a hidden one fires at most once more.
+- A game with no value (a new game) polls every 2 seconds.
+- `poll N` sets the base tier. `launch` and `load` reset it to 2.
+- A long command asks for its own tier while it runs, and the game polls at the
+  fastest request; with no request it polls at the base. `run-to` asks for the
+  slowest tier not above `--poll` (default 30) while the game runs, and for 2
+  seconds while it arms, stops and saves. `stall-watch` asks for the tier of its
+  `--poll`. A request ends with its process.
+- A command waits for its poll, so at a slow tier `date` or `effect` can take up
+  to two poll intervals. Each timeout grows by that time. A poll right after
+  the write can still read the old file, so the second interval is the margin.
+- Changing a tier is a GUI one-shot (`GetVariableSystem.Set`), about 3 seconds.
+- `sleep` stops the poll completely.
+
+The bridge file has a version on its first line (`# pdx-game bridge vN`).
+pdx-game rewrites an older or changed bridge, and refuses to replace a newer
+one: an old process would undo the new bridge on each of its commands, and each
+rewrite costs a hot reload.
+
 ## Bridge sleep
 
-The bridge runs `run agent_cmd.txt` every 2 seconds. Each run revalidates
+The bridge runs `run agent_cmd.txt` at its poll tier. Each run revalidates
 script in the game, and the game can stutter. So `release` (and `sleep`, the
 same command) removes the bridge files after it drops the pause wishes. The
 game stops the poll when the file goes. The state file keeps the target mod.

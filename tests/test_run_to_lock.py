@@ -16,6 +16,9 @@ def fake_game(tmp_path, monkeypatch):
         ymd, wish = reads.pop(0)
         return "d", ymd, wish
     monkeypatch.setattr(cli, "game_probe", probe)
+    # No poll tier changes and no stop marker: the date reads alone end each leg
+    monkeypatch.setattr(cli, "request_poll", lambda state, tier: tier)
+    monkeypatch.setattr(cli, "LogScan", lambda path, token: type("S", (), {"found": lambda self: False})())
     return reads
 
 

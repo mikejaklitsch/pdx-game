@@ -226,6 +226,7 @@ def no_game(user, monkeypatch):
     monkeypatch.setattr(cli, "set_pause_wish", lambda want, timeout, state: calls.append(("wish", want)))
     monkeypatch.setattr(cli, "run_effect", lambda body, timeout, state: ("1337.1.1", [], []))
     monkeypatch.setattr(cli, "run_gui_calls", lambda calls_, timeout, state: calls.append(("gui", calls_)) or ("d", []))
+    monkeypatch.setattr(cli, "press_lobby_start", lambda state, lobby_calls=None: calls.append(("lobby", lobby_calls)))
     monkeypatch.setattr(cli.time, "sleep", lambda s: None)
     return calls
 
@@ -253,8 +254,11 @@ def test_load_writes_continue_game_starts_with_continuelastsave_and_pauses(user,
     assert start[-3:] == ["-debug_mode", "-nosounds", "-continuelastsave"]
     assert not any(a.startswith("-play") or a == "-observe" for a in start)
     kinds = [c[0] for c in no_game]
-    assert kinds.index("bridge") < kinds.index("start") < kinds.index("console") < kinds.index("wish")
-    assert ("console", ["observe"]) in no_game
+    # The save opens in the lobby with no country: Observe and Start there, then hold the pause.
+    # A console observe after that would turn observer mode off again.
+    assert kinds.index("bridge") < kinds.index("start") < kinds.index("lobby") < kinds.index("wish")
+    assert ("lobby", cli.LOBBY_OBSERVE_CALLS) in no_game
+    assert not any(c[0] == "console" for c in no_game)
     assert ("wish", "agent_want_pause") in no_game
     assert no_game[-1] == ("gui", ["[OnSetGameSpeed('(int32)5')]"])
     assert len(state["launches"]) == 1
@@ -265,6 +269,7 @@ def test_load_no_observe_skips_the_console_command(user, no_game):
     make_save(user)
     cli.cmd_load(load_args(observe=False, save="pdx_test_save.eu5"), {})
     assert not any(c[0] == "console" for c in no_game)
+    assert ("lobby", cli.LOBBY_START_CALLS) in no_game
 
 
 def test_load_with_playset_pushes_then_activates(user, no_game):
