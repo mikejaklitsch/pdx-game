@@ -157,21 +157,31 @@ PAUSE_TIMER_FIRED = "And(GetGlobalVariable('agent_pause_armed').IsSet, Not(GetGl
 
 # The bridge text has a version on its first line. pdx-game rewrites an older or changed bridge, and refuses
 # to replace a newer one: a newer pdx-game wrote it, and an older process would undo it on every command.
-BRIDGE_VERSION = 3
+BRIDGE_VERSION = 4
 BRIDGE_VERSION_RE = re.compile(r"pdx-game bridge v(\d+)")
 
-# Poll tiers: seconds between runs of run/agent_cmd.txt. The GUI variable agent_poll selects one; a game
-# with no value polls every DEFAULT_POLL seconds. GUI variables need no script run to change.
+# Poll tiers: seconds between runs of run/agent_cmd.txt. The global variable agent_poll_<tier> selects one;
+# with none set, the game polls every DEFAULT_POLL seconds. An effect sets the variable through the polling
+# bridge, so a tier change rides on an effect that runs anyway and needs no hot reload. (A GUI variable set
+# by a one-shot needed a hot reload, and a game running at speed 5 missed it: 2026-10-07.)
 POLL_TIERS = (1, 2, 5, 10, 30, 60)
 DEFAULT_POLL = 2
-POLL_VAR = "agent_poll"
+POLL_GLOBALS = tuple(f"agent_poll_{t}" for t in POLL_TIERS if t != DEFAULT_POLL)
+
+
+def poll_set(tier: int) -> str:
+    return f"GetGlobalVariable('agent_poll_{tier}').IsSet"
 
 
 def poll_widget(tier: int) -> str:
     """One poll tier. Only the selected tier is visible, and only a visible widget runs its loop."""
-    shown = f"GetVariableSystem.HasValue('{POLL_VAR}', '{tier}')"
     if tier == DEFAULT_POLL:
-        shown = f"Or({shown}, Not(GetVariableSystem.Exists('{POLL_VAR}')))"
+        others = [f"Not({poll_set(t)})" for t in POLL_TIERS if t != DEFAULT_POLL]
+        shown = others[-1]
+        for cond in reversed(others[:-1]):
+            shown = f"And({cond}, {shown})"
+    else:
+        shown = poll_set(tier)
     return f"""	widget = {{
 		name = "agent_poll_{tier}"
 		size = {{ 0 0 }}
@@ -688,7 +698,7 @@ def new_id() -> str:
 # Variables that pdx-game sets or reads in script. The GUI reads and the
 # localization reads do not count for the engine.
 BRIDGE_GLOBALS = ("agent_want_pause", "agent_want_unpause", "agent_pause_armed",
-                  "agent_pause_timer", "agent_gui_location")
+                  "agent_pause_timer", "agent_gui_location") + POLL_GLOBALS
 BRIDGE_LOCALS = ("agent_y", "agent_m", "agent_d")
 
 # The engine warns in error.log about a variable that its script only reads or
@@ -923,23 +933,36 @@ def effective_poll(state: dict) -> int:
     return min(requests.values()) if requests else poll.get("base", DEFAULT_POLL)
 
 
+def poll_effect(tier: int) -> str:
+    """Effect lines that select one poll tier: at most one agent_poll_<tier> global is set."""
+    return "".join(f"set_global_variable = {v}\n" if v == f"agent_poll_{tier}"
+                   else f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
+                   for v in POLL_GLOBALS)
+
+
 def apply_poll(state: dict, timeout: float = 60) -> int:
-    """Tell the game the effective tier when it changed. A GUI variable needs no script run."""
+    """Tell the game the effective tier when it changed, with one effect through the polling bridge."""
     tier = effective_poll(state)
     poll = state["poll"]
     if poll.get("applied", DEFAULT_POLL) != tier:
-        run_gui_calls([f"[GetVariableSystem.Set('{POLL_VAR}', '{tier}')]"], timeout, state)
+        run_effect(poll_effect(tier), timeout, state)
         poll["applied"] = tier
     return tier
 
 
-def request_poll(state: dict, tier: int | None) -> int:
-    """Add this process's request (None drops it) and apply the result."""
+def set_request(state: dict, tier: int | None) -> int:
+    """Record this process's request (None drops it) without telling the game. Returns the effective tier."""
     requests = state.setdefault("poll", {}).setdefault("requests", {})
     if tier is None:
         requests.pop(str(os.getpid()), None)
     else:
         requests[str(os.getpid())] = tier
+    return effective_poll(state)
+
+
+def request_poll(state: dict, tier: int | None) -> int:
+    """Add this process's request (None drops it) and apply the result."""
+    set_request(state, tier)
     return apply_poll(state)
 
 
@@ -1564,7 +1587,9 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
               "if = {\n"
               f"\tlimit = {{ NOT = {{ has_global_variable = agent_cmd_{cid} }} }}\n"
               f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
-              f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
+              # A save keeps the globals: a save made at a slow tier would load at that tier
+              + "".join("\t" + ln + "\n" for ln in poll_effect(DEFAULT_POLL).splitlines())
+              + f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
               "}\n")
     dtail = LogTail(DEBUG_LOG)
     subprocess.run(["cmd.exe", "/c", "start", "", "/D", to_win(GAME_BIN), "eu5.exe", *argv],
@@ -1572,8 +1597,8 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
     launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
     launches.append(time.time())
     state["launches"] = launches
-    # A new game has no agent_poll GUI variable, so it polls at the default tier. The base goes back to the
-    # default too; the requests of running commands stay and apply at their next step.
+    # The ack effect below clears the tier variables a save may carry, so the game polls at the default tier.
+    # The base goes back to the default too; the requests of running commands stay and apply at their next step.
     state["poll"] = {"requests": state.get("poll", {}).get("requests", {})}
     save_state(state)
     t0 = time.time()
@@ -2128,10 +2153,20 @@ def run_leg(args, days: int, target: tuple[int, int, int], label: str, slow: int
             pass
     cid = new_id()
     token = f"AGENT_STOP {cid} "
-    write_bom(STOP_FILE, f'debug_log = "{token}[GetDateString] {PADDING}"\n')
+
+    def arm(st):
+        # The tier after the stop: this run-to back at the default, other requests unchanged
+        after = set_request(st, DEFAULT_POLL)
+        # The stop marker also selects that tier, so the stop and the save run at it
+        write_bom(STOP_FILE, f'debug_log = "{token}[GetDateString] {PADDING}"\n' + poll_effect(after))
+        tier = set_request(st, slow)
+        # The slow tier goes in the arm effect itself: no hot reload and no extra round trip
+        arm_run_to(days, st, poll_effect(tier))
+        st["poll"]["applied"] = tier
+        return after
     marker = LogScan(DEBUG_LOG, token)
     try:
-        locked_step(lambda st: (arm_run_to(days, st), request_poll(st, slow)))
+        after = locked_step(arm)
         deadline = time.time() + args.timeout
         next_read, last = time.time() + args.poll, None
         while not marker.found():
@@ -2148,18 +2183,26 @@ def run_leg(args, days: int, target: tuple[int, int, int], label: str, slow: int
             if day_number(*now) >= day_number(*target) and now == last:
                 break
             last, next_read = now, time.time() + args.poll
+        if marker.found():
+            # The marker file ran, so the game polls at the tier it selected
+            def stopped(st):
+                set_request(st, DEFAULT_POLL)
+                st["poll"]["applied"] = after
+            locked_step(stopped)
     finally:
         write_bom(STOP_FILE, NOOP_TEXT)
 
 
-def arm_run_to(days: int, state: dict) -> None:
-    """Unpause with the run-to timer set: the bridge presses pause when the timer expires, days days later."""
+def arm_run_to(days: int, state: dict, extra: str = "") -> None:
+    """Unpause with the run-to timer set: the bridge presses pause when the timer expires, days days later.
+    extra: more effect lines for the same effect, before the unpause (run-to: the poll tier)."""
     # One effect: the flags must be set before the unpause. Set one bridge round trip later, they come
     # after a short timer has already expired, and the pause lands days late.
     run_effect("".join(f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
                        for v in ("agent_pause_timer", "agent_want_pause"))
                + f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n"
-               "set_global_variable = agent_pause_armed\n"
+               + extra
+               + "set_global_variable = agent_pause_armed\n"
                "set_global_variable = agent_want_unpause", 60, state)
     record_wish(state, "unpause")
 

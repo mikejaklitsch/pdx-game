@@ -98,9 +98,10 @@ def test_bridge_variable_lists_cover_the_source():
     src = open(cli.__file__, encoding="utf-8").read()
     names = set(re.findall(r"(?:global_variable|GetGlobalVariable\(')\s*=?\s*(?:\{ name = )?(agent_[a-z_]+)\b", src))
     names |= set(re.findall(r"local_variable = \{ name = (agent_[a-z_]+)", src))
-    # Per-command guards are set and read in the same file
-    names = {n for n in names if n not in ("agent_cmd_", "agent_cack_")}
+    # Per-command guards are set and read in the same file; the poll tier names are built per tier
+    names = {n for n in names if n not in ("agent_cmd_", "agent_cack_", "agent_poll_")}
     assert names <= set(cli.BRIDGE_GLOBALS) | set(cli.BRIDGE_LOCALS), names
+    assert set(cli.POLL_GLOBALS) <= set(cli.BRIDGE_GLOBALS)
 
 
 def test_gui_ack_retries_and_comes_last():

@@ -164,10 +164,16 @@ or 60 seconds. Each run makes the engine revalidate script, which writes about
 3,600 lines to `debug.log` (most of them "Adding trigger after
 PostInitAndValidate"). At 2 seconds that is about 100,000 lines a minute.
 
-- One widget per tier sits inside the `agent_bridge` widget. The GUI variable
-  `agent_poll` selects the tier, so a change needs no script run and no game
-  restart. Only the visible widget loops; a hidden one fires at most once more.
-- A game with no value (a new game) polls every 2 seconds.
+- One widget per tier sits inside the `agent_bridge` widget, so new tiers need
+  no game restart. The global variable `agent_poll_<tier>` selects the tier;
+  with none set, the game polls every 2 seconds. Only the visible widget loops;
+  a hidden one fires at most once more.
+- An effect sets the variable through the polling bridge. `run-to` puts its slow
+  tier into the arm effect, and its stop marker file selects the fast tier
+  again, so a tier change costs no extra command. (A GUI variable set by a
+  one-shot needed a hot reload, which a game at speed 5 missed.)
+- A save keeps the variable, so `launch` and `load` clear it in their first
+  effect.
 - `poll N` sets the base tier. `launch` and `load` reset it to 2.
 - A long command asks for its own tier while it runs, and the game polls at the
   fastest request; with no request it polls at the base. `run-to` asks for the
@@ -177,7 +183,7 @@ PostInitAndValidate"). At 2 seconds that is about 100,000 lines a minute.
 - A command waits for its poll, so at a slow tier `date` or `effect` can take up
   to two poll intervals. Each timeout grows by that time. A poll right after
   the write can still read the old file, so the second interval is the margin.
-- Changing a tier is a GUI one-shot (`GetVariableSystem.Set`), about 3 seconds.
+- `poll N` and the other tier changes outside `run-to` cost one effect.
 - `sleep` stops the poll completely.
 
 The bridge file has a version on its first line (`# pdx-game bridge vN`).
