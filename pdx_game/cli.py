@@ -107,6 +107,12 @@ RUN_DIR = USER_DIR / "run"
 CMD_FILE = RUN_DIR / "agent_cmd.txt"
 ACK_FILE = RUN_DIR / "agent_ack.txt"
 START_FILE = RUN_DIR / "agent_start.txt"
+# The injected lobby widget runs this file first, so its log line proves that the
+# game reloaded the lobby copy.
+LOBBY_MARK_FILE = RUN_DIR / "agent_lobby.txt"
+# The lobby-closed ack retries, so it has its own ack file. A retry that fires after its ack
+# then runs a no-op; through the shared ack file it would ack the next command before it ran.
+LOBBY_ACK_FILE = RUN_DIR / "agent_lobby_ack.txt"
 LOG_DIR = USER_DIR / "logs"
 DEBUG_LOG = LOG_DIR / "debug.log"
 ERROR_LOG = LOG_DIR / "error.log"
@@ -129,6 +135,9 @@ ALWAYS_VISIBLE = "[Not(IsGameSpeedEqualOrGreaterThan('(int32)99'))]"
 # writes the file again, NUDGES times at most.
 NUDGE_AFTER = 8.0
 NUDGES = 3
+# The same for the lobby copy, which is a large file and reloads more slowly.
+LOBBY_NUDGE_AFTER = 15.0
+LOBBY_NUDGES = 4
 
 # Extra seconds for the game to hot-reload a bridge that was asleep or wiped
 WAKE_GRACE = 30.0
@@ -143,6 +152,13 @@ def oneshot_guard(cid: str) -> str:
 
 # A run-to pause is armed and its timer has run out
 PAUSE_TIMER_FIRED = "And(GetGlobalVariable('agent_pause_armed').IsSet, Not(GetGlobalVariable('agent_pause_timer').IsSet))"
+# A run-to slow-down is armed and its timer has run out (or it has none)
+SLOW_TIMER_FIRED = "And(GetGlobalVariable('agent_slow_armed').IsSet, Not(GetGlobalVariable('agent_slow_timer').IsSet))"
+# Speed 5 has no tick cap, so the GUI sees an expired timer about 23 days late (early game).
+# run-to drops to SLOW_SPEED (capped at 5 days a second) SLOW_LEAD_DAYS before the target,
+# and the pause then lands on the exact day.
+SLOW_SPEED = 4
+SLOW_LEAD_DAYS = 60
 
 BRIDGE_TEXT = f"""# pdx-game bridge. pdx-game injects and repairs this file; do not edit it.
 
@@ -189,12 +205,23 @@ widget = {{
 	visible = "[And({PAUSE_TIMER_FIRED}, Not(IsGameUserPaused))]"
 	state = {{ name = _show on_start = "[OnPause]" }}
 }}
+
+# run-to: drops speed 5 to {SLOW_SPEED} when the slow-down timer expires. It shows only at speed 5, so it sets
+# the speed once and hides.
+widget = {{
+	name = "agent_bridge_slow_at"
+	size = {{ 0 0 }}
+	visible_at_creation = no
+	visible = "[And({SLOW_TIMER_FIRED}, IsGameSpeedEqualOrGreaterThan('(int32)5'))]"
+	state = {{ name = _show on_start = "[OnSetGameSpeed('(int32){SLOW_SPEED}')]" }}
+}}
 """
 
 REGISTRY_TEXT = """gui/agent_bridge.gui = agent_bridge
 gui/agent_bridge.gui = agent_bridge_pause
 gui/agent_bridge.gui = agent_bridge_unpause
 gui/agent_bridge.gui = agent_bridge_pause_at
+gui/agent_bridge.gui = agent_bridge_slow_at
 gui/agent_bridge_cmd.gui = agent_bridge_cmd
 """
 
@@ -230,15 +257,17 @@ LOBBY_START_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.Vars.Clear
 
 
 def lobby_start_text() -> str:
+    """A copy of the vanilla lobby file with a widget that presses Start. Its
+    first call runs agent_lobby.txt, whose log line proves the reload."""
     vanilla = (GAME_DIR / LOBBY_GUI).read_text(encoding="utf-8-sig")
     if vanilla.count(LOBBY_ANCHOR) != 1:
         raise GameError(f"the Start button anchor is not unique in vanilla {LOBBY_GUI}; "
                         "a patch changed the file")
     states = []
-    for i, call in enumerate(LOBBY_START_CALLS):
+    for i, call in enumerate(["[ExecuteConsoleCommandsForced('run agent_lobby.txt')]"] + LOBBY_START_CALLS):
         name = "_show" if i == 0 else f"agent_s{i}"
         nxt = (f"\n\t\t\t\tduration = 0.2\n\t\t\t\tnext = agent_s{i + 1}"
-               if i + 1 < len(LOBBY_START_CALLS) else "")
+               if i < len(LOBBY_START_CALLS) else "")
         states.append(f'\t\t\tstate = {{\n\t\t\t\tname = {name}\n'
                       f'\t\t\t\ton_start = "{call}"{nxt}\n\t\t\t}}\n')
     widget = ('\t\twidget = {\n\t\t\tname = "agent_lobby_start"\n\t\t\tsize = { 0 0 }\n'
@@ -248,18 +277,29 @@ def lobby_start_text() -> str:
 
 
 def lobby_closed_ack_text(cid: str) -> str:
-    # The child shows only after the lobby closes, so its ack proves the start.
+    # The parent runs the start marker as soon as the game loads the file, so a
+    # missed reload is nudged like any one-shot. The child shows only after the
+    # lobby closes, so its ack proves the start. The ack retries every second:
+    # when the lobby is already closed, the start marker and the ack fall in one
+    # frame, and the console rejects the second command (see gui_calls_text).
     return f"""# pdx-game one-shot lobby-closed ack (armed, command {cid}).
 widget = {{
 	name = "agent_bridge_cmd"
 	size = {{ 0 0 }}
 	visible_at_creation = no
-	visible = "{ALWAYS_VISIBLE}"
+	visible = "{oneshot_guard(cid)}"
+	state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_start.txt')]" }}
 	widget = {{
 		size = {{ 0 0 }}
 		visible_at_creation = no
 		visible = "[Not(IsLobbyOpen)]"
-		state = {{ name = _show on_start = "[ExecuteConsoleCommandsForced('run agent_ack.txt')]" }}
+		state = {{ name = _show on_start = "[PdxGuiWidget.TriggerAnimation('agent_ack_retry')]" }}
+		state = {{
+			name = agent_ack_retry
+			duration = 1
+			on_finish = "[ExecuteConsoleCommandsForced('run agent_lobby_ack.txt')]"
+			next = agent_ack_retry
+		}}
 	}}
 }}
 """
@@ -543,8 +583,10 @@ def parse_ack(text: str, token: str) -> str:
     """Return the game date that the ack line carries."""
     for ln in text.splitlines():
         if token in ln:
-            rest = ln.split(token, 1)[1].replace(PADDING, "").replace("x" * 64, "")
-            return rest.strip().rstrip("x").strip()
+            # The engine cuts a long line and ends it with a NUL byte, so the padding
+            # left after the date varies; strip it all.
+            rest = ln.split(token, 1)[1].replace(PADDING, "")
+            return re.sub(r"[\sx\x00]+$", "", rest).strip()
     return "?"
 
 
@@ -556,7 +598,7 @@ def new_id() -> str:
 # Variables that pdx-game sets or reads in script. The GUI reads and the
 # localization reads do not count for the engine.
 BRIDGE_GLOBALS = ("agent_want_pause", "agent_want_unpause", "agent_pause_armed",
-                  "agent_pause_timer", "agent_gui_location")
+                  "agent_pause_timer", "agent_slow_armed", "agent_slow_timer", "agent_gui_location")
 BRIDGE_LOCALS = ("agent_y", "agent_m", "agent_d")
 
 # The engine warns in error.log about a variable that its script only reads or
@@ -572,6 +614,35 @@ VARIABLE_TOUCH = (
     + "".join(f"\t\tset_global_variable = {v}\n" for v in BRIDGE_GLOBALS)
     + "".join(f"\t\tset_local_variable = {v}\n" for v in BRIDGE_LOCALS)
     + "\t}\n")
+
+
+# Variable names in a caller's effect, by kind. The engine logs a "set but never used" or "used but
+# never set" warning for each after every later console run. A test effect often sets a variable only to
+# print it in debug_log, and a localization read does not count, so the wrapper touches every name too.
+EFFECT_VAR_PATTERNS = {
+    "local": re.compile(r"(?:set|change)_local_variable\s*=\s*(?:\{\s*name\s*=\s*)?([A-Za-z0-9_]+)"
+                        r"|local_var:([A-Za-z0-9_]+)|GetLocalVariable\('([A-Za-z0-9_]+)'\)"),
+    "global": re.compile(r"(?:set|change)_global_variable\s*=\s*(?:\{\s*name\s*=\s*)?([A-Za-z0-9_]+)"
+                         r"|global_var:([A-Za-z0-9_]+)|GetGlobalVariable\('([A-Za-z0-9_]+)'\)"),
+    "scope": re.compile(r"(?<![a-z_])(?:set|change)_variable\s*=\s*(?:\{\s*name\s*=\s*)?([A-Za-z0-9_]+)"
+                        r"|(?<![a-z_])var:([A-Za-z0-9_]+)|GetVariable\('([A-Za-z0-9_]+)'\)"),
+}
+TOUCH_EFFECTS = {"local": ("has_local_variable", "set_local_variable"),
+                 "global": ("has_global_variable", "set_global_variable"),
+                 "scope": ("has_variable", "set_variable")}
+
+
+def effect_variable_touch(body: str) -> str:
+    """A never-run branch that sets and reads every variable the effect names."""
+    reads, sets = [], []
+    for kind, pattern in EFFECT_VAR_PATTERNS.items():
+        names = {g for m in pattern.findall(body) for g in m if g and g != "name"}
+        has, set_ = TOUCH_EFFECTS[kind]
+        reads += [f"\t\t\t{has} = {n}" for n in sorted(names)]
+        sets += [f"\t\t{set_} = {n}" for n in sorted(names)]
+    if not reads:
+        return ""
+    return "\tif = {\n\t\tlimit = {\n\t\t\talways = no\n" + "\n".join(reads) + "\n\t\t}\n" + "\n".join(sets) + "\n\t}\n"
 
 
 def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], list[str]]:
@@ -590,6 +661,7 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
         f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
         f"{inner}\n"
         f"{VARIABLE_TOUCH}"
+        f"{effect_variable_touch(body)}"
         f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
         "}\n")
     dtail, etail = LogTail(DEBUG_LOG), LogTail(ERROR_LOG)
@@ -625,7 +697,7 @@ def run_console(commands: list[str], timeout: float, state: dict) -> str:
     return run_oneshot(lambda cid: cmd_armed_text(";".join(commands), cid), timeout, state)
 
 
-def run_oneshot(build, timeout: float, state: dict, nudge: bool = True) -> str:
+def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file: Path = ACK_FILE) -> str:
     """Arm the one-shot bridge and wait for its ack. Returns the game date.
 
     build(cid) returns the armed text. It runs agent_start.txt first and
@@ -644,7 +716,7 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True) -> str:
     write_bom(START_FILE, f'debug_log = "AGENT_CSTART {cid} {PADDING}"\n')
     # The ack reads the variable it sets: a variable that no script reads
     # puts a "set but never used" line in error.log on every command.
-    write_bom(ACK_FILE,
+    write_bom(ack_file,
               f"set_global_variable = {{ name = agent_cack_{cid} value = yes days = 30 }}\n"
               f"if = {{\n\tlimit = {{ has_global_variable = agent_cack_{cid} }}\n"
               f'\tdebug_log = "AGENT_CACK {cid} [GetDateString] {PADDING}"\n}}\n')
@@ -657,7 +729,7 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True) -> str:
         text = wait_for(dtail, token, timeout)
     finally:
         write_bom(target / CMD_GUI, CMD_IDLE_TEXT)
-        write_bom(ACK_FILE, NOOP_TEXT)
+        write_bom(ack_file, NOOP_TEXT)
         write_bom(START_FILE, NOOP_TEXT)
     return parse_ack(text, token)
 
@@ -675,6 +747,20 @@ def wait_for_reload(tail: LogTail, start_token: str, target: Path, armed: str) -
                     "commands cannot run. The polling bridge still works (effect, date). "
                     "A game restart recovers the one-shot bridge; ask the user first.")
             write_bom(target / CMD_GUI, armed + f"# rewrite {attempt}: the game missed a reload\n")
+
+
+def wait_for_lobby_reload(tail: LogTail, mark: str, lobby: Path, text: str) -> None:
+    """Wait for the lobby widget's marker. Write the lobby copy again when it is late."""
+    for attempt in range(1, LOBBY_NUDGES + 1):
+        try:
+            wait_for(tail, mark, LOBBY_NUDGE_AFTER)
+            return
+        except Timeout:
+            if attempt == LOBBY_NUDGES:
+                raise GameError(
+                    f"the game did not reload the lobby copy {LOBBY_GUI} after {LOBBY_NUDGES} writes, "
+                    "so the Start button was not pressed. Quit the game and launch again.")
+            write_bom(lobby, text + f"# rewrite {attempt}: the game missed a reload\n")
 
 
 def gui_calls_text(calls: list[str], cid: str) -> str:
@@ -825,6 +911,47 @@ def hover(x: int, y: int):
         raise GameError("hover failed: " + (proc.stderr or proc.stdout).strip()[:400])
 
 
+CLICK_PS1 = r"""param([int]$X, [int]$Y, [int]$Right)
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public class PdxClick { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e); }
+'@
+[PdxClick]::SetProcessDPIAware() | Out-Null
+$h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxClick+R
+[PdxClick]::GetWindowRect($h, [ref]$r) | Out-Null
+[PdxClick]::SetForegroundWindow($h) | Out-Null
+[PdxClick]::SetCursorPos($r.L + $X - 3, $r.T + $Y - 3) | Out-Null
+Start-Sleep -Milliseconds 100
+[PdxClick]::SetCursorPos($r.L + $X, $r.T + $Y) | Out-Null
+Start-Sleep -Milliseconds 150
+# Left button: down 0x0002, up 0x0004. Right button: down 0x0008, up 0x0010.
+$down = if ($Right) { 0x0008 } else { 0x0002 }
+[PdxClick]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 80
+[PdxClick]::mouse_event($down * 2, 0, 0, 0, [UIntPtr]::Zero)
+"""
+
+
+def click(x: int, y: int, right: bool):
+    """Click at (x, y) in window pixels, the pixels of a full-size screenshot."""
+    require_running()
+    WIN_TEMP.mkdir(parents=True, exist_ok=True)
+    ps1 = WIN_TEMP / "click.ps1"
+    if read_text(ps1) != CLICK_PS1:
+        ps1.write_text(CLICK_PS1, encoding="utf-8")
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", to_win(ps1), "-X", str(x), "-Y", str(y), "-Right", "1" if right else "0"],
+        capture_output=True, text=True, cwd="/mnt/c")
+    if proc.returncode:
+        raise GameError("click failed: " + (proc.stderr or proc.stdout).strip()[:400])
+
+
 def zoom(steps: int):
     """Scroll the mouse wheel over the centre of the game window.
     Positive steps zoom in. The game window takes focus."""
@@ -839,6 +966,336 @@ def zoom(steps: int):
         capture_output=True, text=True, cwd="/mnt/c")
     if proc.returncode:
         raise GameError("zoom failed: " + (proc.stderr or proc.stdout).strip()[:400])
+
+
+# ---------------------------------------------------------------- playsets
+# The game reads playsets.json and continue_game.json at start. Each function
+# looks up USER_DIR when it runs, so a test can point it at a copy.
+WORKSHOP_APP_ID = "3450310"
+CONTINUE_DESC = "Save description not implemented"
+
+
+def playsets_path() -> Path:
+    return USER_DIR / "playsets.json"
+
+
+def continue_path() -> Path:
+    return USER_DIR / "continue_game.json"
+
+
+def workshop_dir() -> Path:
+    """The Steam workshop folder of the game. PDX_WORKSHOP_DIR overrides it."""
+    if os.environ.get("PDX_WORKSHOP_DIR"):
+        return Path(os.environ["PDX_WORKSHOP_DIR"])
+    # GAME_BIN is <library>/steamapps/common/<game>/binaries
+    return GAME_BIN.parents[2] / "workshop" / "content" / WORKSHOP_APP_ID
+
+
+def load_playsets() -> dict:
+    try:
+        return json.loads(playsets_path().read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise GameError(f"no playsets.json in {USER_DIR}")
+
+
+def write_playsets(data: dict) -> None:
+    # The game writes the file without a BOM. A rename keeps a half-written file away from the game.
+    path = playsets_path()
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent="\t", ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def playset_names(data: dict) -> list[str]:
+    return [ps.get("name", "") for ps in data.get("playsets", [])]
+
+
+def find_playset(data: dict, name: str) -> dict:
+    """The playset with this name. An exact match wins over a case-insensitive one."""
+    sets = data.get("playsets", [])
+    for ps in sets:
+        if ps.get("name") == name:
+            return ps
+    folded = [ps for ps in sets if ps.get("name", "").lower() == name.lower()]
+    if len(folded) == 1:
+        return folded[0]
+    raise GameError(f"no playset named {name!r}. Known playsets:\n  "
+                    + "\n  ".join(playset_names(data)))
+
+
+def active_playset(data: dict) -> dict | None:
+    return next((ps for ps in data.get("playsets", []) if ps.get("isActive")), None)
+
+
+def set_active_playset(data: dict, name: str) -> str:
+    """Make one playset the only active one. Returns its exact name.
+    The active entry has "name" first and "isActive" second; the other keys keep their order."""
+    target = find_playset(data, name)
+    sets = data.get("playsets", [])
+    for i, ps in enumerate(sets):
+        if ps is target:
+            rest = {k: v for k, v in ps.items() if k not in ("name", "isActive")}
+            sets[i] = {"name": ps.get("name"), "isActive": True, **rest}
+        else:
+            ps.pop("isActive", None)
+    return target.get("name")
+
+
+def mod_display_name(path: str) -> str:
+    """The name in the mod's .metadata/metadata.json, else the folder name."""
+    folder = win_to_wsl(path.rstrip("/\\"))
+    try:
+        meta = json.loads((folder / ".metadata" / "metadata.json").read_text(encoding="utf-8-sig"))
+        if meta.get("name"):
+            return meta["name"]
+    except (OSError, ValueError):
+        pass
+    return folder.name
+
+
+def game_mod_path(folder: Path) -> str:
+    """The playsets.json form of a folder: a drive path with '/' and a trailing '/'."""
+    m = re.match(r"^/mnt/([a-z])/(.*)$", str(folder))
+    text = f"{m.group(1).upper()}:/{m.group(2)}" if m else str(folder)
+    return text.rstrip("/") + "/"
+
+
+def same_mod_path(a: str, b: str) -> bool:
+    def norm(p):
+        return p.replace("\\", "/").rstrip("/").lower()
+    return norm(a) == norm(b)
+
+
+def resolve_mod(spec: str) -> str:
+    """Turn a mod path or name into its playsets.json path. A name matches the
+    folder name, the metadata name or the metadata id of a local or workshop mod."""
+    if "/" in spec or "\\" in spec:
+        folder = win_to_wsl(spec.rstrip("/\\"))
+        if not folder.is_dir():
+            raise GameError(f"mod folder not found: {spec}")
+        return game_mod_path(folder)
+    found = []
+    for root in (USER_DIR / "mod", workshop_dir()):
+        try:
+            folders = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for folder in folders:
+            keys = {folder.name.lower()}
+            try:
+                meta = json.loads((folder / ".metadata" / "metadata.json").read_text(encoding="utf-8-sig"))
+                keys |= {str(meta.get("name", "")).lower(), str(meta.get("id", "")).lower()}
+            except (OSError, ValueError):
+                pass
+            if spec.lower() in keys:
+                found.append(folder)
+    if not found:
+        raise GameError(f"no local or workshop mod has the folder name, name or id {spec!r}")
+    if len(found) > 1:
+        raise GameError(f"{spec!r} matches more than one mod; pass a path:\n  "
+                        + "\n  ".join(str(p) for p in found))
+    return game_mod_path(found[0])
+
+
+def playset_mod_index(ps: dict, spec: str) -> int:
+    """The index of the playset mod that the path or name names."""
+    mods = ps.get("orderedListMods", [])
+    if "/" in spec or "\\" in spec:
+        hits = [i for i, m in enumerate(mods) if same_mod_path(m.get("path", ""), spec)]
+    else:
+        hits = [i for i, m in enumerate(mods)
+                if spec.lower() in (win_to_wsl(m.get("path", "").rstrip("/")).name.lower(),
+                                    mod_display_name(m.get("path", "")).lower())]
+    if len(hits) != 1:
+        listed = "\n  ".join(f"{mod_display_name(m.get('path', ''))}: {m.get('path')}" for m in mods)
+        raise GameError(f"{spec!r} matches {len(hits)} mods of playset {ps.get('name')!r}. Its mods:\n  " + listed)
+    return hits[0]
+
+
+def set_dlc(ps: dict, dlc_id: str, enabled: bool) -> None:
+    for d in ps.get("DLC", []):
+        if d.get("paradoxAppId") == dlc_id:
+            d["isEnabled"] = enabled
+            return
+    raise GameError(f"playset {ps.get('name')!r} has no DLC {dlc_id!r}. Its DLC ids:\n  "
+                    + "\n  ".join(d.get("paradoxAppId", "") for d in ps.get("DLC", [])))
+
+
+def refuse_while_running(what: str) -> None:
+    # The game reads these files at start and can write them back, so a change while it runs is lost.
+    if game_pid():
+        raise GameError(f"the game is running; {what} needs a stopped game")
+
+
+def read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def push_playset(state: dict) -> dict:
+    """Put the active playset name and the continue_game.json text on the stack in the state."""
+    active = active_playset(load_playsets())
+    raw = read_bytes(continue_path())
+    entry = {"playset": active.get("name") if active else None,
+             "continue_game": raw.decode("utf-8", errors="surrogateescape") if raw is not None else None,
+             "time": time.time()}
+    state.setdefault("playset_stack", []).append(entry)
+    return entry
+
+
+def pop_playset(state: dict) -> dict:
+    """Restore the newest stack entry and drop it. The entry stays when its playset no longer exists."""
+    stack = state.get("playset_stack", [])
+    if not stack:
+        raise GameError("the playset stack is empty")
+    entry = stack[-1]
+    data = load_playsets()
+    if entry["playset"] is not None:
+        set_active_playset(data, entry["playset"])
+        write_playsets(data)
+    if entry["continue_game"] is None:
+        continue_path().unlink(missing_ok=True)
+    else:
+        continue_path().write_bytes(entry["continue_game"].encode("utf-8", errors="surrogateescape"))
+    stack.pop()
+    return entry
+
+
+def switch_playset(name: str, state: dict) -> None:
+    """Push the current state, then make the playset active. The caller checks that the game is stopped."""
+    data = load_playsets()
+    find_playset(data, name)
+    entry = push_playset(state)
+    exact = set_active_playset(data, name)
+    write_playsets(data)
+    print(f"active playset: {exact} (was {entry['playset']}). "
+          "`pdx-game playset pop` restores the previous playset and continue_game.json", flush=True)
+
+
+def continue_game_text(title: str, date: str, version: str) -> str:
+    """continue_game.json as the game writes it: tab-indented, a tab after each colon."""
+    rows = [("title", title), ("desc", CONTINUE_DESC), ("date", date), ("rawGameVersion", version)]
+    body = ",\n".join(f"\t{json.dumps(k)}:\t{json.dumps(v, ensure_ascii=False)}" for k, v in rows)
+    return "{\n" + body + "\n}\n"
+
+
+def cmd_playset_list(args, state):
+    data = load_playsets()
+    for ps in data.get("playsets", []):
+        mark = "*" if ps.get("isActive") else " "
+        print(f"{mark} {ps.get('name')}" + (" (active)" if ps.get("isActive") else ""))
+        mods = [mod_display_name(m["path"]) for m in ps.get("orderedListMods", [])
+                if m.get("isEnabled", True) and m.get("path")]
+        dlc = [d["paradoxAppId"] for d in ps.get("DLC", []) if d.get("isEnabled") and d.get("paradoxAppId")]
+        print("    mods: " + (", ".join(mods) if mods else "none"))
+        print("    dlc:  " + (", ".join(dlc) if dlc else "none"))
+    stack = state.get("playset_stack", [])
+    if stack:
+        print(f"stack: {len(stack)} entr{'y' if len(stack) == 1 else 'ies'}, newest {stack[-1]['playset']}")
+
+
+def cmd_playset_activate(args, state):
+    refuse_while_running("playset activate")
+    data = load_playsets()
+    old = active_playset(data)
+    exact = set_active_playset(data, args.name)
+    write_playsets(data)
+    print(f"active playset: {exact} (was {old.get('name') if old else 'none'})")
+
+
+def cmd_playset_push(args, state):
+    refuse_while_running("playset push")
+    entry = push_playset(state)
+    print(f"pushed playset {entry['playset']} and continue_game.json; "
+          f"stack depth {len(state['playset_stack'])}")
+
+
+def cmd_playset_pop(args, state):
+    refuse_while_running("playset pop")
+    entry = pop_playset(state)
+    title = "none"
+    if entry["continue_game"]:
+        try:
+            title = json.loads(entry["continue_game"]).get("title", "?")
+        except ValueError:
+            title = "?"
+    print(f"restored playset {entry['playset']} and continue_game.json (title {title}); "
+          f"stack depth {len(state.get('playset_stack', []))}")
+
+
+def cmd_playset_create(args, state):
+    refuse_while_running("playset create")
+    data = load_playsets()
+    if any(n.lower() == args.name.lower() for n in playset_names(data)):
+        raise GameError(f"a playset named {args.name!r} exists")
+    source = find_playset(data, args.source)
+    rest = {k: v for k, v in source.items() if k not in ("name", "isActive")}
+    new = json.loads(json.dumps({"name": args.name, **rest}))
+    for dlc_id in args.dlc_on:
+        set_dlc(new, dlc_id, True)
+    for dlc_id in args.dlc_off:
+        set_dlc(new, dlc_id, False)
+    mods = new.setdefault("orderedListMods", [])
+    for spec in args.remove_mod:
+        mods.pop(playset_mod_index(new, spec))
+    for spec in args.add_mod:
+        path = resolve_mod(spec)
+        hit = next((m for m in mods if same_mod_path(m.get("path", ""), path)), None)
+        if hit:
+            hit["isEnabled"] = True
+        else:
+            mods.append({"path": path, "isEnabled": True})
+    data.setdefault("playsets", []).append(new)
+    write_playsets(data)
+    print(f"created playset {args.name} from {source.get('name')} (not active)")
+    print("    mods: " + ", ".join(mod_display_name(m["path"]) for m in mods if m.get("isEnabled", True)))
+    print("    dlc:  " + ", ".join(d["paradoxAppId"] for d in new.get("DLC", []) if d.get("isEnabled")))
+
+
+def cmd_load(args, state):
+    if not args.approved:
+        raise GameError("load needs --approved. Ask the user first, then pass it.")
+    if game_pid():
+        raise GameError("the game is already running")
+    warn_save_folder()
+    name = args.save[:-4] if args.save.endswith(".eu5") else args.save
+    save = SAVE_DIR / f"{name}.eu5"
+    if not save.is_file():
+        raise GameError(f"no save {save}")
+    if args.playset:
+        switch_playset(args.playset, state)
+    # The new file keeps the game version of the old one; the game writes the same value back.
+    version = ""
+    old = read_text(continue_path())
+    if old:
+        try:
+            version = json.loads(old.lstrip("﻿")).get("rawGameVersion", "")
+        except ValueError:
+            pass
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(save.stat().st_mtime))
+    continue_path().write_text(continue_game_text(name, stamp, version), encoding="utf-8")
+    ensure_bridge(state)
+    # An armed one-shot left from an old session must not fire in the loaded game
+    cmd_gui = bridge_target(state) / CMD_GUI
+    if read_text(cmd_gui) != "﻿" + CMD_IDLE_TEXT:
+        write_bom(cmd_gui, CMD_IDLE_TEXT)
+    print(f"loading {save.name} ({save.stat().st_size / 1e6:.0f} MB) with bridge in mod '{state['target']}'",
+          flush=True)
+    start_game(LAUNCH_ARGS + ["-continuelastsave"], args.timeout, state)
+    if args.observe:
+        run_console(["observe"], 60, state)
+        print("entered observer mode", flush=True)
+    # The engine repeats its variable warnings after every command that follows; silence them first.
+    quiet_warnings(state)
+    set_pause_wish("agent_want_pause", 30, state)
+    d1 = run_effect("", 30, state)[0]
+    time.sleep(4)
+    d2 = run_effect("", 30, state)[0]
+    print(f"paused at {d2}" if d1 == d2 else f"WARNING: pause did not hold ({d1} -> {d2})")
+    run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], 30, state)
+    print(f"speed set to {args.speed}", flush=True)
 
 
 # ---------------------------------------------------------------- CLI handlers
@@ -906,18 +1363,34 @@ def cmd_watch(args, state):
         time.sleep(2)
 
 
-def cmd_launch(args, state):
-    if not args.approved:
-        raise GameError("launch needs --approved. Ask the user first, then pass it.")
-    if game_pid():
-        raise GameError("the game is already running")
-    launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
-    if launches and time.time() - launches[-1] < LAUNCH_COOLDOWN and not args.reason:
-        mins = (time.time() - launches[-1]) / 60
-        raise GameError(
-            f"last launch was {mins:.0f} min ago. Prefer console commands, effects and "
-            "hot reload over restarts. Pass --reason to launch anyway.")
-    ensure_bridge(state)
+def dev_mod_root() -> Path | None:
+    """The mod folder (it holds .metadata) that contains the working directory."""
+    p = Path.cwd().resolve()
+    while not (p / ".metadata").is_dir():
+        if p.parent == p:
+            return None
+        p = p.parent
+    return p
+
+
+def lint_gate():
+    """Run pdx-lint on the dev mod that holds the working directory. A launch
+    takes several minutes, so a lint failure stops it before the game starts."""
+    p = dev_mod_root()
+    if p is None:
+        print("lint skipped: the working directory is not inside a mod", flush=True)
+        return
+    if not shutil.which("pdx-lint"):
+        raise GameError("pdx-lint is not on PATH. Pass --no-lint to launch without it.")
+    proc = subprocess.run(["pdx-lint", str(p)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise GameError(f"{proc.stdout.rstrip()}\nlaunch blocked by lint errors. Pass --no-lint to skip.")
+    print(f"lint passed: {p.name}", flush=True)
+
+
+def start_game(argv: list[str], timeout: float, state: dict) -> str:
+    """Start eu5.exe with argv, record the launch and wait for the bridge to ack.
+    Returns the game date of the ack."""
     cid = new_id()
     token = f"AGENT_ACK {cid} "
     write_bom(CMD_FILE,
@@ -926,12 +1399,10 @@ def cmd_launch(args, state):
               f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
               f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
               "}\n")
-    # -observe starts a hands-off mode that overrides pause, also a manual click.
-    # The lobby route enters the same observer mode as the Observe button.
-    argv = LAUNCH_ARGS + (["-observe"] if args.observe_flag else LOBBY_ARGS)
     dtail = LogTail(DEBUG_LOG)
     subprocess.run(["cmd.exe", "/c", "start", "", "/D", to_win(GAME_BIN), "eu5.exe", *argv],
                    cwd="/mnt/c", capture_output=True)
+    launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
     launches.append(time.time())
     state["launches"] = launches
     save_state(state)
@@ -940,39 +1411,87 @@ def cmd_launch(args, state):
     time.sleep(5)
     require_running()
     try:
-        text = wait_for(dtail, token, args.timeout)
+        text = wait_for(dtail, token, timeout)
     finally:
         write_bom(CMD_FILE, NOOP_TEXT)
-    print(f"bridge up after {time.time() - t0:.0f} s, date {parse_ack(text, token)}", flush=True)
+    date = parse_ack(text, token)
+    print(f"bridge up after {time.time() - t0:.0f} s, date {date}", flush=True)
+    return date
+
+
+def cmd_launch(args, state):
+    if not args.approved:
+        raise GameError("launch needs --approved. Ask the user first, then pass it.")
+    if game_pid():
+        raise GameError("the game is already running")
+    warn_save_folder()
+    if not args.no_lint:
+        lint_gate()
+    launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
+    if launches and time.time() - launches[-1] < LAUNCH_COOLDOWN and not args.reason:
+        mins = (time.time() - launches[-1]) / 60
+        raise GameError(
+            f"last launch was {mins:.0f} min ago. Prefer console commands, effects and "
+            "hot reload over restarts. Pass --reason to launch anyway.")
+    if args.playset:
+        switch_playset(args.playset, state)
+    ensure_bridge(state)
+    # -observe starts a hands-off mode that overrides pause, also a manual click.
+    # The lobby route enters the same observer mode as the Observe button.
+    argv = LAUNCH_ARGS + (["-observe"] if args.observe_flag else LOBBY_ARGS)
+    start_game(argv, args.timeout, state)
     if args.observe_flag:
         if not args.running:
             print("WARNING: pause does not hold under -observe; the game keeps running")
         return
     lobby = bridge_target(state) / LOBBY_GUI
     t1 = time.time()
-    write_bom(lobby, lobby_start_text())
+    lobby_text = lobby_start_text()
+    lid = new_id()
+    write_bom(LOBBY_MARK_FILE, f'debug_log = "AGENT_LOBBY {lid} {PADDING}"\n')
+    ltail = LogTail(DEBUG_LOG)
+    write_bom(lobby, lobby_text)
     try:
-        run_oneshot(lobby_closed_ack_text, 120, state, nudge=False)
+        wait_for_lobby_reload(ltail, f"AGENT_LOBBY {lid} ", lobby, lobby_text)
+        run_oneshot(lobby_closed_ack_text, 120, state, ack_file=LOBBY_ACK_FILE)
     finally:
         lobby.unlink(missing_ok=True)
+        write_bom(LOBBY_MARK_FILE, NOOP_TEXT)
     print(f"lobby closed after {time.time() - t1:.0f} s", flush=True)
+    # The game runs at the default speed 3 once the lobby closes; hold it before anything else
+    set_pause_wish("agent_want_pause", 30, state)
     run_console(["observe"], 60, state)
     print("entered observer mode", flush=True)
+    # The engine repeats its variable warnings after every command that follows; silence them first.
+    quiet_warnings(state)
+    # The speed goes first, so the game never runs at the default speed 3. The one-day start run
+    # goes at most at SLOW_SPEED: at speed 5 the pause would land weeks late.
+    first = args.speed if args.running else min(args.speed, SLOW_SPEED)
+    run_gui_calls([f"[OnSetGameSpeed('(int32){first}')]"], 30, state)
     # The date is frozen in the lobby too, so only a moving date proves the start.
-    set_pause_wish("agent_want_unpause", 30, state)
-    d1 = run_effect("", 30, state)[0]
-    time.sleep(4)
-    d2 = run_effect("", 30, state)[0]
-    if d1 == d2:
-        raise GameError(f"the date did not move after unpause ({d1}); take a screenshot")
-    print(f"observer game running at {d2}", flush=True)
+    start = script_date(state)
     if args.running:
+        set_pause_wish("agent_want_unpause", 30, state)
+    else:
+        # The run-to timer pauses on the next day, so the start moves by one day at any speed
+        arm_run_to(1, state)
+    deadline, last = time.time() + 60, None
+    while True:
+        time.sleep(1)
+        now = script_date(state)
+        moved = day_number(*now) > day_number(*start)
+        if moved and (args.running or now == last):
+            break
+        if time.time() > deadline:
+            raise GameError("the date did not move after unpause ({}-{:02d}-{:02d}); take a screenshot".format(*now))
+        last = now
+    shown = "{}-{:02d}-{:02d}".format(*now)
+    if args.running:
+        print(f"observer game running at {shown}", flush=True)
         return
     set_pause_wish("agent_want_pause", 30, state)
-    d1 = run_effect("", 30, state)[0]
-    time.sleep(4)
-    d2 = run_effect("", 30, state)[0]
-    print(f"paused at {d2}" if d1 == d2 else f"WARNING: pause did not hold ({d1} -> {d2})")
+    run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], 30, state)
+    print(f"observer game started; paused at {shown}, speed {args.speed}", flush=True)
 
 
 def cmd_quit(args, state):
@@ -1016,7 +1535,78 @@ def cmd_effect(args, state):
     print_effect_result(*run_effect(body, args.timeout, state), decode_markup=args.decode)
 
 
-DISARM = "if = { limit = { has_global_variable = agent_pause_armed } remove_global_variable = agent_pause_armed }\n"
+# After each console run that carries effects, the engine checks variable use again and logs every
+# "used but never set" and "set but never used" warning again, each with its "Possible match" lines.
+# A name that a never-run branch sets and reads drops out of that check for the rest of the session.
+WARNING_RE = re.compile(r"(Variable|Flag) '([A-Za-z0-9_.]+)' is (?:used but is never set|set but is never used)")
+FLAG_TOUCH_VAR = "agent_flag_touch"
+
+
+def warned_names(text: str) -> tuple[set[str], set[str]]:
+    """(variables, flags) that the error log warns about."""
+    variables, flags = set(), set()
+    for kind, name in WARNING_RE.findall(text):
+        (flags if kind == "Flag" else variables).add(name)
+    return variables, flags
+
+
+def names_in_mod(names: set[str], mod: Path | None) -> set[str]:
+    """The names that the mod's own script uses. Their warnings stay visible: they are the mod's to fix.
+    A generated copy of a vanilla file (first line AUTO-GENERATED) does not count: its names are vanilla's."""
+    if mod is None or not names:
+        return set()
+    if (mod / ".git").exists():
+        cmd = ["git", "-C", str(mod), "grep", "-l", "-w", "--untracked", "-I"]
+        for n in sorted(names):
+            cmd += ["-e", n]
+        out = subprocess.run(cmd + ["--", "*.txt"], capture_output=True, text=True, errors="replace").stdout
+        files = [mod / rel for rel in out.splitlines()]
+    else:
+        files = list(mod.rglob("*.txt"))
+    pattern = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+    found = set()
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if "AUTO-GENERATED" in text.split("\n", 1)[0]:
+            continue
+        found.update(pattern.findall(text))
+    return found
+
+def touch_text(variables: set[str], flags: set[str]) -> str:
+    """A branch that never runs, but sets and reads each name."""
+    reads = [f"\t\thas_variable = {v}" for v in sorted(variables)]
+    sets = [f"\tset_variable = {v}" for v in sorted(variables)]
+    if flags:
+        reads.append(f"\t\thas_variable = {FLAG_TOUCH_VAR}")
+        reads += [f"\t\tvar:{FLAG_TOUCH_VAR} = flag:{f}" for f in sorted(flags)]
+        sets += [f"\tset_variable = {{ name = {FLAG_TOUCH_VAR} value = flag:{f} }}" for f in sorted(flags)]
+    return "if = {\n\tlimit = {\n\t\talways = no\n" + "\n".join(reads) + "\n\t}\n" + "\n".join(sets) + "\n}\n"
+
+
+def quiet_warnings(state: dict) -> None:
+    """Silence the repeated variable warnings for names that the dev mod does not use."""
+    try:
+        log = ERROR_LOG.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        log = ""
+    variables, flags = warned_names(log)
+    keep = names_in_mod(variables | flags, dev_mod_root())
+    variables, flags = variables - keep, flags - keep
+    if variables or flags:
+        run_effect(touch_text(variables, flags), 30, state)
+    print(f"silenced {len(variables) + len(flags)} repeated variable warnings"
+          + (f"; kept {len(keep)} that the mod uses: {', '.join(sorted(keep))}" if keep else ""), flush=True)
+
+
+def cmd_quiet(args, state):
+    quiet_warnings(state)
+
+
+DISARM = "".join(f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
+                 for v in ("agent_pause_armed", "agent_slow_armed"))
 
 
 def set_pause_wish(want: str, timeout: float, state: dict):
@@ -1074,16 +1664,15 @@ def cmd_date(args, state):
 
 
 def cmd_console(args, state):
+    # Game time moves only through pause and unpause (user rule).
+    if any(c.split()[0].lower() == "tick_day" for c in args.commands if c.split()):
+        raise GameError("tick_day is not allowed: move game time with unpause/pause or run-to")
     date = run_console(args.commands, args.timeout, state)
     print(f"ran {len(args.commands)} command(s), game date {date}")
 
 
-def cmd_tick(args, state):
-    date = run_console([f"tick_day {args.days}"], args.timeout, state)
-    print(f"ticked {args.days} day(s), game date {date}")
-
-
-def save_game(name: str, timeout: float, state: dict) -> str:
+def save_game(name: str, timeout: float, state: dict, purpose: str = "", source: str = "save",
+              keep: bool = False) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         raise GameError("save names may use letters, digits, '_' and '-' only")
     start = time.time()
@@ -1097,13 +1686,142 @@ def save_game(name: str, timeout: float, state: dict) -> str:
         except FileNotFoundError:
             st = None
         if st and st.st_mtime >= start - 2 and not p.with_name(p.name + ".tmp").exists():
+            record_save(name, st.st_size, date, source, purpose, "keep" if keep else "delete")
             return f"saved at {date}: {p} ({st.st_size / 1e6:.1f} MB)"
         time.sleep(1)
     raise Timeout(f"{p} did not appear")
 
 
 def cmd_save(args, state):
-    print(save_game(args.name, args.timeout, state))
+    print(save_game(args.name, args.timeout, state, args.purpose, "save", args.keep))
+
+
+# ---------------------------------------------------------------- save manifest
+# Every save that pdx-game writes gets a row here, so test saves can be pruned
+# later. prune acts only on rows of this file: it never touches a save that
+# pdx-game did not write.
+MANIFEST = STATE_DIR / "test_saves.tsv"
+MANIFEST_FIELDS = ["save", "size_mb", "game_date", "created", "source", "purpose", "status", "reason"]
+SAVE_STATUSES = ("keep", "delete", "review")
+# launch and load warn when the save folder is larger than this
+SAVE_WARN_GB = 20
+
+
+def read_manifest() -> list[dict]:
+    text = read_text(MANIFEST)
+    if not text:
+        return []
+    lines = text.splitlines()
+    header = lines[0].split("\t")
+    rows = []
+    for line in lines[1:]:
+        if line.strip():
+            row = dict(zip(header, line.split("\t")))
+            rows.append({f: row.get(f, "") for f in MANIFEST_FIELDS})
+    return rows
+
+
+def write_manifest(rows: list[dict]) -> None:
+    # Write and rename: save (under the command lock) and saves (without it) can overlap
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    clean = lambda v: str(v).replace("\t", " ").replace("\n", " ")
+    text = "\n".join(["\t".join(MANIFEST_FIELDS)]
+                     + ["\t".join(clean(r[f]) for f in MANIFEST_FIELDS) for r in rows]) + "\n"
+    tmp = MANIFEST.with_name(f"{MANIFEST.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, MANIFEST)
+
+
+def record_save(name: str, size: int, date: str, source: str, purpose: str, status: str) -> None:
+    """Add the save to the manifest. A save under a name already listed replaces its row."""
+    rows = [r for r in read_manifest() if r["save"] != name]
+    rows.append({"save": name, "size_mb": f"{size / 1e6:.1f}", "game_date": date,
+                 "created": time.strftime("%Y-%m-%d %H:%M"), "source": source,
+                 "purpose": purpose, "status": status, "reason": ""})
+    write_manifest(rows)
+
+
+def save_path(name: str) -> Path:
+    return SAVE_DIR / f"{name}.eu5"
+
+
+def folder_bytes(folder: Path) -> int:
+    try:
+        return sum(f.stat().st_size for f in folder.iterdir() if f.is_file())
+    except FileNotFoundError:
+        return 0
+
+
+def warn_save_folder() -> None:
+    total = folder_bytes(SAVE_DIR)
+    if total > SAVE_WARN_GB * 1e9:
+        marked = sum(save_path(r["save"]).stat().st_size for r in read_manifest()
+                     if r["status"] == "delete" and save_path(r["save"]).is_file())
+        print(f"WARNING: the save folder holds {total / 1e9:.1f} GB (limit {SAVE_WARN_GB} GB); "
+              f"{marked / 1e9:.1f} GB of test saves are marked delete. "
+              "Show them with `pdx-game saves`; the user approves `saves prune --approved`.")
+
+
+def cmd_saves_list(args, state):
+    rows = [r for r in read_manifest() if not args.status or r["status"] == args.status]
+    if not rows:
+        print("no saves in the manifest" + (f" with status {args.status}" if args.status else ""))
+        return
+    totals: dict[str, float] = {}
+    for r in rows:
+        p = save_path(r["save"])
+        mb = p.stat().st_size / 1e6 if p.is_file() else 0.0
+        status = r["status"] if p.is_file() else "gone"
+        totals[status] = totals.get(status, 0.0) + mb
+        line = f"{status:<6} {mb:8.1f} MB  {r['game_date']:<14} {r['created']}  {r['save']}"
+        extra = "; ".join(x for x in (r["purpose"], r["reason"]) if x)
+        print(line + (f"  ({extra})" if extra else ""))
+    print("total: " + ", ".join(f"{k} {v / 1e3:.2f} GB" for k, v in sorted(totals.items())))
+
+
+def cmd_saves_mark(args, state):
+    rows = read_manifest()
+    known = {r["save"] for r in rows}
+    missing = [n for n in args.names if n not in known]
+    if missing:
+        raise GameError("not in the manifest: " + ", ".join(missing) + ". pdx-game tracks only its own saves")
+    for r in rows:
+        if r["save"] in args.names:
+            r["status"] = args.saves_cmd
+            r["reason"] = args.reason or r["reason"]
+    write_manifest(rows)
+    print(f"marked {len(args.names)} save(s) {args.saves_cmd}")
+
+
+def recycle(paths: list[Path]) -> None:
+    """Send files to the Windows Recycle Bin, so a prune can be undone until the bin is emptied."""
+    for i in range(0, len(paths), 40):
+        calls = "; ".join(
+            "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+            .format(to_win(p).replace("'", "''")) for p in paths[i:i + 40])
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                               "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; " + calls],
+                              capture_output=True, text=True, cwd="/mnt/c")
+        if proc.returncode != 0:
+            raise GameError("recycle failed: " + (proc.stderr or proc.stdout).strip()[:400])
+
+
+def cmd_saves_prune(args, state):
+    rows = read_manifest()
+    doomed = [r for r in rows if r["status"] == "delete" and save_path(r["save"]).is_file()]
+    gone = [r for r in rows if not save_path(r["save"]).is_file()]
+    total = sum(save_path(r["save"]).stat().st_size for r in doomed)
+    for r in doomed:
+        print(f"  {save_path(r['save']).stat().st_size / 1e6:8.1f} MB  {r['save']}")
+    if not args.approved:
+        print(f"would send {len(doomed)} save(s), {total / 1e9:.2f} GB, to the Recycle Bin. "
+              "Ask the user, then run `pdx-game saves prune --approved`.")
+        return
+    recycle([save_path(r["save"]) for r in doomed])
+    drop = {r["save"] for r in doomed + gone}
+    write_manifest([r for r in rows if r["save"] not in drop])
+    print(f"sent {len(doomed)} save(s), {total / 1e9:.2f} GB, to the Recycle Bin; "
+          f"dropped {len(drop)} row(s) from the manifest")
 
 
 # EU5 dates have no leap years
@@ -1158,8 +1876,41 @@ def parse_checkpoint(text: str) -> tuple[tuple[int, int, int], str | None]:
     date, _, name = text.partition(":")
     found = re.fullmatch(r"(\d{1,4})[-.](\d{1,2})[-.](\d{1,2})", date)
     if not found:
-        raise GameError(f"a checkpoint is DATE or DATE:SAVE, with DATE like 1342-01-01: {text!r}")
+        raise GameError("a checkpoint is DATE or DATE:SAVE, with DATE like 1342-01-01 or a span like "
+                        f"+30d, +6m, +2y: {text!r}")
     return tuple(int(part) for part in found.groups()), name or None
+
+
+def add_span(ymd: tuple[int, int, int], amount: int, unit: str) -> tuple[int, int, int]:
+    """The date amount days (d), months (m) or years (y) after ymd. A month or year step keeps
+    the day of the month, cut to the length of the target month."""
+    y, m, d = ymd
+    if unit == "d":
+        y, rest = divmod(day_number(y, m, d) + amount, 365)
+        m = 1
+        while rest >= MONTH_DAYS[m - 1]:
+            rest -= MONTH_DAYS[m - 1]
+            m += 1
+        return y, m, rest + 1
+    months = m - 1 + amount * (12 if unit == "y" else 1)
+    y, m = y + months // 12, months % 12 + 1
+    return y, m, min(d, MONTH_DAYS[m - 1])
+
+
+def resolve_checkpoints(texts: list[str], start: tuple[int, int, int]) -> list[tuple[tuple[int, int, int], str | None]]:
+    """The checkpoints as dates, sorted. A span (+30d, +6m, +2y) counts from the checkpoint before it
+    in the argument order, and the first one from start, so +1y:a +1y:b gives two yearly stops."""
+    out, base = [], start
+    for text in texts:
+        date, _, name = text.partition(":")
+        span = re.fullmatch(r"\+(\d+)([dmy])", date)
+        if span:
+            target, name = add_span(base, int(span[1]), span[2]), name or None
+        else:
+            target, name = parse_checkpoint(text)
+        out.append((target, name))
+        base = target
+    return sorted(out)
 
 
 def cmd_run_to(args, state):
@@ -1167,26 +1918,23 @@ def cmd_run_to(args, state):
     pause there (agent_bridge_pause_at), so the stop is exact at any speed and no command polls while the game runs
     fast. The command then waits for the date to stop at the target, holds the pause and saves when asked.
     Each step takes the lock on its own, so other commands can run while run-to waits."""
-    checkpoints = sorted(parse_checkpoint(text) for text in args.checkpoints)
-    if args.speed is not None:
-        # A lost speed ack is not an error here: the speed lands without it
-        try:
-            locked_step(lambda st: cmd_speed(argparse.Namespace(speed=args.speed, timeout=20), st))
-        except Timeout:
-            pass
-    for target, name in checkpoints:
-        today = locked_step(script_date)
+    start = locked_step(script_date)
+    checkpoints = resolve_checkpoints(args.checkpoints, start)
+    for i, (target, name) in enumerate(checkpoints):
+        today = start if i == 0 else locked_step(script_date)
         days = day_number(*target) - day_number(*today)
         label = "{}-{:02d}-{:02d}".format(*target)
         if days > 0:
-            def arm(st):
-                run_effect("if = { limit = { has_global_variable = agent_pause_timer } remove_global_variable = agent_pause_timer }\n"
-                           f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n"
-                           "set_global_variable = agent_pause_armed", 60, st)
-                set_pause_wish("agent_want_unpause", 60, st)
-                # set_pause_wish disarms; arm again after it
-                run_effect("set_global_variable = agent_pause_armed", 60, st)
-            locked_step(arm)
+            # Each checkpoint sets the speed again: the slow-down before the last one left SLOW_SPEED.
+            # A run inside the slow-down lead goes at SLOW_SPEED from the start: at speed 5 the GUI
+            # reacts too late for any timer inside it. A lost speed ack is not an error: the speed lands.
+            if args.speed is not None:
+                speed = args.speed if days > SLOW_LEAD_DAYS else min(args.speed, SLOW_SPEED)
+                try:
+                    locked_step(lambda st: cmd_speed(argparse.Namespace(speed=speed, timeout=20), st))
+                except Timeout:
+                    pass
+            locked_step(lambda st: arm_run_to(days, st))
             deadline = time.time() + args.timeout
             last = None
             while True:
@@ -1206,9 +1954,24 @@ def cmd_run_to(args, state):
             set_pause_wish("agent_want_pause", 60, st)
             line = f"{label}: paused at " + "{}-{:02d}-{:02d}".format(*script_date(st))
             if name:
-                line += "; " + save_game(name, 300, st)
+                line += "; " + save_game(name, 300, st, args.purpose, "run-to")
             return line
         print(locked_step(stop), flush=True)
+
+
+def arm_run_to(days: int, state: dict) -> None:
+    """Unpause with the run-to timer set: the bridge presses pause when the timer expires, days days later.
+    The slow-down timer expires SLOW_LEAD_DAYS earlier; a shorter run slows down at once."""
+    slow = (f"set_global_variable = {{ name = agent_slow_timer value = yes days = {days - SLOW_LEAD_DAYS} }}\n"
+            if days > SLOW_LEAD_DAYS else "")
+    # One effect: the flags must be set before the unpause. Set one bridge round trip later, they come
+    # after a short timer has already expired, and the pause lands days late.
+    run_effect("".join(f"if = {{ limit = {{ has_global_variable = {v} }} remove_global_variable = {v} }}\n"
+                       for v in ("agent_pause_timer", "agent_slow_timer", "agent_want_pause"))
+               + f"set_global_variable = {{ name = agent_pause_timer value = yes days = {days} }}\n" + slow
+               + "set_global_variable = agent_slow_armed\nset_global_variable = agent_pause_armed\n"
+               "set_global_variable = agent_want_unpause", 60, state)
+    record_wish(state, "unpause")
 
 
 def run_to_poll(state: dict, label: str) -> tuple[int, int, int]:
@@ -1454,6 +2217,11 @@ def cmd_hover(args, state):
     print(f"cursor at {args.x},{args.y} (window pixels)")
 
 
+def cmd_click(args, state):
+    click(args.x, args.y, args.right)
+    time.sleep(args.wait)
+    print(f"{'right' if args.right else 'left'} click at {args.x},{args.y} (window pixels)")
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="pdx-game", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1475,8 +2243,46 @@ def main(argv=None):
     p.add_argument("--approved", action="store_true", help="the user approved this launch")
     p.add_argument("--reason", help="why a restart is needed within the cooldown")
     p.add_argument("--running", action="store_true", help="leave the game unpaused")
+    p.add_argument("--speed", type=int, default=5,
+                   help="game speed to set before the first unpause (OnSetGameSpeed value); default 5, the fastest")
     p.add_argument("--observe-flag", action="store_true",
                    help="use -observe (faster, but pause does not hold)")
+    p.add_argument("--no-lint", action="store_true",
+                   help="skip the pdx-lint check on the dev mod in the working directory")
+    p.add_argument("--playset", help="push the current playset, then make this playset active before the launch "
+                   "(playset pop restores the old one)")
+    p = add("load", cmd_load, "start the game on an existing save, enter observer mode and pause it", timeout=1800)
+    p.add_argument("save", help="save file name in 'save games', with or without .eu5")
+    p.add_argument("--playset", help="push the current playset, then make this playset active before the load")
+    p.add_argument("--approved", action="store_true", help="the user approved this game start")
+    p.add_argument("--speed", type=int, default=5,
+                   help="game speed to set after the load (OnSetGameSpeed value); default 5, the fastest")
+    p.add_argument("--observe", action=argparse.BooleanOptionalAction, default=True,
+                   help="run the console command observe after the load (default: yes)")
+    ps = sub.add_parser("playset", help="list, activate, create, push and pop playsets in playsets.json",
+                        description="List, activate, create, push and pop playsets. "
+                        "The commands that change files refuse while the game runs.")
+    pss = ps.add_subparsers(dest="playset_cmd", required=True)
+
+    def add_ps(name, fn, help):
+        q = pss.add_parser(name, help=help, description=help)
+        q.set_defaults(fn=fn)
+        return q
+    add_ps("list", cmd_playset_list, "print each playset with its enabled mods and DLC; * marks the active one")
+    q = add_ps("activate", cmd_playset_activate, "make this playset the only active one")
+    q.add_argument("name")
+    add_ps("push", cmd_playset_push, "save the active playset name and continue_game.json on the stack")
+    add_ps("pop", cmd_playset_pop, "restore the newest stack entry: the active playset and continue_game.json")
+    q = add_ps("create", cmd_playset_create, "copy a playset under a new name, not active, with changes")
+    q.add_argument("name", help="name of the new playset")
+    q.add_argument("--from", dest="source", required=True, metavar="EXISTING", help="playset to copy")
+    q.add_argument("--dlc-on", action="extend", nargs="+", default=[], metavar="ID", help="paradoxAppId values to enable")
+    q.add_argument("--dlc-off", action="extend", nargs="+", default=[], metavar="ID", help="paradoxAppId values to disable")
+    q.add_argument("--add-mod", action="extend", nargs="+", default=[], metavar="PATH_OR_NAME",
+                   help="mod folder path, or a folder name, metadata name or id of a local or workshop mod")
+    q.add_argument("--remove-mod", action="extend", nargs="+", default=[], metavar="PATH_OR_NAME",
+                   help="mod path, folder name or display name in the copied playset")
+    add("quiet",cmd_quiet, "silence the repeated variable warnings for names the dev mod does not use")
     p = add("quit", cmd_quit, "stop the game process")
     p.add_argument("--approved", action="store_true", help="the user approved this quit")
     p = add("effect", cmd_effect, "run an effect; prints its debug_log lines", timeout=30)
@@ -1496,14 +2302,33 @@ def main(argv=None):
     p.add_argument("speed", type=int)
     p = add("console", cmd_console, "run console commands", timeout=60)
     p.add_argument("commands", nargs="+", help="one argument per console command")
-    p = add("tick", cmd_tick, "advance N days with tick_day", timeout=600)
-    p.add_argument("days", type=int)
-    p = add("save", cmd_save, "save the game under a name", timeout=300)
+    p = add("save", cmd_save, "save the game under a name and record it in the save manifest", timeout=300)
     p.add_argument("name")
+    p.add_argument("--purpose", default="", help="why the save exists; shown by `saves`")
+    p.add_argument("--keep", action="store_true", help="record it as keep (default: delete, for test saves)")
+    sv = sub.add_parser("saves", help="list, mark and prune the saves that pdx-game wrote",
+                        description="List, mark and prune the saves that pdx-game wrote (the save manifest). "
+                        "prune sends the saves marked delete to the Recycle Bin, and only with --approved.")
+    svs = sv.add_subparsers(dest="saves_cmd")
+    sv.set_defaults(fn=cmd_saves_list, status=None)
+    q = svs.add_parser("list", help="print each save with status, size and game date, and the totals")
+    q.set_defaults(fn=cmd_saves_list)
+    q.add_argument("--status", choices=SAVE_STATUSES)
+    for status in SAVE_STATUSES:
+        q = svs.add_parser(status, help=f"mark saves {status}")
+        q.set_defaults(fn=cmd_saves_mark)
+        q.add_argument("names", nargs="+", metavar="NAME")
+        q.add_argument("--reason", default="")
+    q = svs.add_parser("prune", help="send the saves marked delete to the Recycle Bin (needs --approved)")
+    q.set_defaults(fn=cmd_saves_prune)
+    q.add_argument("--approved", action="store_true", help="the user approved this prune")
     p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there exactly and save when named", timeout=3600)
-    p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="like 1342-01-01 or 1342-01-01:my_save")
-    p.add_argument("--speed", type=int, help="set the game speed first (OnSetGameSpeed value)")
+    p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="a date like 1342-01-01, or a span like +30d, +6m or +2y that counts from the "
+                   "checkpoint before it (the first from today); :NAME saves there")
+    p.add_argument("--speed", type=int, default=5,
+                   help="set the game speed first (OnSetGameSpeed value); default 5, the fastest")
     p.add_argument("--poll", type=float, default=5, help="seconds between date reads while waiting")
+    p.add_argument("--purpose", default="", help="recorded with each checkpoint save in the save manifest")
     p = add("stall-watch", cmd_stall_watch,
             "report once when the game date stops while unpause is wanted; run one in the background")
     p.add_argument("--after", type=float, default=60,
@@ -1531,6 +2356,11 @@ def main(argv=None):
     p.add_argument("x", type=int)
     p.add_argument("y", type=int)
     p.add_argument("--wait", type=float, default=1.0, help="seconds to wait for the tooltip")
+    p = add("click", cmd_click, "click at window pixels; --right gives a map order to the selected unit")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p.add_argument("--right", action="store_true", help="right button")
+    p.add_argument("--wait", type=float, default=0.5, help="seconds to wait after the click")
 
     args = ap.parse_args(argv)
     try:
@@ -1552,7 +2382,7 @@ def main(argv=None):
         return 1
 
 
-UNLOCKED = {"watch", "run-to", "stall-watch"}
+UNLOCKED = {"watch", "run-to", "stall-watch", "saves"}
 
 
 if __name__ == "__main__":

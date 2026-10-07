@@ -68,8 +68,15 @@ terminal. It puts the bridge back every 2 seconds.
 | Command | What it does |
 |---|---|
 | `status` | Game process, bridge state, launch history |
-| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. `--running` leaves it unpaused |
+| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. It sets speed 5 (`--speed N` for another) before the first unpause, so the game never runs at the default speed 3. The run-to timer then pauses it on the next day (2 April 1337). `--running` leaves it unpaused |
+| `launch --approved --playset <name>` | The same launch, but it first pushes the current playset and `continue_game.json` (see `playset push`) and makes `<name>` active |
+| `load <save> --approved [--playset <name>] [--no-observe] [--speed N]` | Start the game on an existing save in `save games` (`-continuelastsave`), enter observer mode (unless `--no-observe`) and pause it. It writes `continue_game.json` to point at the save. `--playset` pushes the current playset first. Default `--timeout` is 1800 s, for large saves |
+| `playset list` | Print each playset with its enabled mods (metadata names) and DLC ids; `*` marks the active one |
+| `playset activate <name>` | Make one playset the only active one |
+| `playset push` / `playset pop` | Save the active playset name and `continue_game.json` on a stack in the pdx-game state, or restore the newest entry byte for byte |
+| `playset create <name> --from <existing>` | Copy a playset under a new name, not active. `--dlc-on ID`, `--dlc-off ID`, `--add-mod PATH_OR_NAME` and `--remove-mod PATH_OR_NAME` change the copy. A mod name matches a folder name, metadata name or metadata id of a local or workshop mod |
 | `quit --approved` | Kill the game process |
+| `quiet` | Silence the engine's repeated variable warnings for names the dev mod does not use (`launch` runs it). Warnings for names the mod's own, non-generated files use stay visible and are listed |
 | `effect '<script>'` | Run an effect. Also takes a file path, or `-` for stdin. Prints its `debug_log` lines (with the continuation lines of multi-line text) and any error.log lines. `--decode` strips text markup and expands `STRINGPAIRLIST` tooltip bodies, so a breakdown such as `[THIS.GetPop.GetGoodsInformation]` prints its factor lines |
 | `console <cmd> [<cmd> ...]` | Run console commands, one argument per command |
 | `pause` / `unpause` | Pause or unpause, and keep that state |
@@ -77,9 +84,11 @@ terminal. It puts the bridge back every 2 seconds.
 | `wake` | Wake a sleeping bridge now. Every command that needs the bridge also wakes it |
 | `speed N` | Set the game speed |
 | `date` | Print the game date |
-| `tick N` | Advance N days with `tick_day` |
-| `save <name>` | Save the game and wait until the file is written |
-| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause on that exact day and save when a name is given. `--speed N` sets the speed first. A game-side timer variable that expires on the target day makes the bridge press pause, so the stop is exact at any speed; the command reads the date from script (`current_year`/`current_month`/`current_day`) only to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
+| `save <name> [--purpose TEXT] [--keep]` | Save the game, wait until the file is written, and record it in the save manifest (`~/.local/state/pdx-game/test_saves.tsv`) as delete, or keep with `--keep`. `run-to` records its checkpoint saves the same way (`--purpose`) |
+| `saves [list] [--status S]` | Print the saves that pdx-game wrote: status, size, game date, purpose, and the totals. A file that no longer exists shows as `gone` |
+| `saves keep\|delete\|review NAME... [--reason R]` | Change the status of saves in the manifest. Names outside the manifest are refused |
+| `saves prune [--approved]` | Without `--approved`, list the saves marked delete and their total. With it, send them to the Windows Recycle Bin and drop their rows. It never touches a save outside the manifest. `launch` and `load` warn when the save folder passes 20 GB |
+| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause on that exact day and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so even a one-day run stops on time. Speed 5 has no tick cap, and there the pause lands about one day late, so a second timer drops the game to speed 4 for the last 60 days, and a run of 60 days or less goes at speed 4 from the start. Each checkpoint sets speed 5 again. The stop is exact; the command reads the date from script (`current_year`/`current_month`/`current_day`) only to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
 | `stall-watch` | Report once when the game date stops while unpause is wanted. See [Stall watch](#stall-watch) |
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
 | `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path |
@@ -94,15 +103,16 @@ Examples:
 ```bash
 pdx-game effect 'debug_log = "[GetDateString]"'
 pdx-game effect my_test.txt
-pdx-game console "tick_day 30"
+pdx-game console "observe"
 pdx-game screenshot --at paris --zoom 5
 pdx-game select paris                       # open the location window
 pdx-game hover 150 677 && pdx-game screenshot  # capture a tooltip
 pdx-game gui "[SetMapMode('development')]"
 ```
 
-`launch` and `quit` need `--approved`. This stops an agent from restarting
-your game without asking. `launch` also refuses a second launch within 10
+`launch`, `load` and `quit` need `--approved`. This stops an agent from restarting
+your game without asking. The `playset` commands that change files refuse while
+the game runs, because the game reads `playsets.json` at start and can write it back. `launch` also refuses a second launch within 10
 minutes unless you pass `--reason "..."`.
 
 ## Stall watch
@@ -164,13 +174,29 @@ the same rule as for a deploy that wipes the mod folder.
 
 ## Notes
 
+- After every console run that carries effects, the engine checks variable use
+  again and logs each "used but never set" and "set but never used" warning
+  again, with dozens of "Possible match" lines. A name that a never-run branch
+  sets and reads drops out of that check for the session. So `effect` wraps
+  each caller's effect with such a branch for every variable the effect names
+  (local, scope and global), and `quiet` does the same once for the vanilla
+  and other-mod names in error.log. A check effect that sets a variable only
+  to print it in debug_log therefore adds no warnings: a read in localization
+  does not count for the engine.
+
 - Commands take a file lock, so two callers cannot interleave. `run-to` and
   `stall-watch` take it only for each step, so other commands run between steps.
 - `launch` edits a temporary copy of the vanilla `multiplayer_lobby.gui` to
   press Start. If a patch changes that file, `launch` stops with an error.
-  Start the game by hand in that case.
+  Start the game by hand in that case. The copy's widget first runs
+  `run/agent_lobby.txt`, whose log line proves the reload. With no line after
+  15 seconds, `launch` writes the copy again, up to four times. The
+  lobby-closed ack is a one-shot with a start marker, so a missed reload of
+  it is rewritten like any other one-shot. A launch that cannot confirm the
+  closed lobby exits non-zero and never sends `observe`: check the exit code
+  in scripts, or the game keeps running as the lobby country.
 - `pdx-game remove` deletes every bridge file from the mod folder.
-- `console`, `tick`, `speed`, `gui` and the other one-shot commands hot-reload
+- `console`, `speed`, `gui` and the other one-shot commands hot-reload
   `gui/agent_bridge_cmd.gui`. The game can miss a reload. Each armed text
   carries its command id, so two writes of the same command never look
   unchanged to the game. Each one-shot first logs a start marker. With no
