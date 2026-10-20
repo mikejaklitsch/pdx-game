@@ -1,5 +1,9 @@
 # pdx-game
 
+> Part of **[pdx-toolkit](https://github.com/mikejaklitsch/pdx-toolkit)**, developer tooling and AI-agent integration for *Europa Universalis V* modding.
+>
+> **In plain English:** remote-controls the running game (run code, pause, save, profile, screenshot), although the game has no remote API.
+
 Drive a running Europa Universalis V game from WSL: run effects and console
 commands, pause and unpause, set the speed, save, run the script profiler, and
 take screenshots. It is built for scripted testing and for AI coding agents,
