@@ -116,7 +116,9 @@ def test_every_bridge_file_has_a_bom_awake_and_asleep(sandbox):
     state = {}
     cli.ensure_bridge(state)
     files = [sandbox / rel for rel in bridge_files(sandbox)] + [cli.CMD_FILE]
-    assert len(files) == 4
+    # The popup copies exist only where the vanilla source files do
+    copies = sum((cli.GAME_DIR / rel).is_file() for rel in cli.POPUP_GUIS)
+    assert len(files) == 4 + copies
     for path in files:
         assert path.read_bytes().startswith(b"\xef\xbb\xbf"), path
     cli.sleep_bridge(state)
@@ -138,3 +140,87 @@ def test_remove_still_deletes_every_file(sandbox):
     cli.ensure_bridge(state)
     cli.cmd_remove(argparse.Namespace(), state)
     assert bridge_files(sandbox) == []
+
+
+def test_idle_watcher_waits_while_the_bridge_was_used_recently(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    state["idle_watcher"] = cli.os.getpid()
+    state["last_use"] = 1000.0
+    assert cli.idle_sleep_step(state, 1030.0) == 90
+    assert "asleep" not in state and bridge_files(sandbox) != [cli.REGISTRY]
+
+
+def test_idle_watcher_sleeps_an_idle_bridge_like_release(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    monkeypatch.setattr(cli, "game_pid", lambda: 1)
+    effects = []
+    monkeypatch.setattr(cli, "run_effect", lambda body, timeout, st: effects.append(body) or ("1 May, 1340", [], []))
+    state["idle_watcher"] = cli.os.getpid()
+    state["last_use"] = 1000.0
+    assert cli.idle_sleep_step(state, 1200.0) is None
+    assert effects == [cli.RELEASE_EFFECT]
+    assert state["asleep"] and state["wish"]["want"] == "release"
+    assert bridge_files(sandbox) == [cli.REGISTRY]
+    assert "idle_watcher" not in state
+
+
+def test_idle_watcher_does_not_put_removed_bridge_files_back(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    cli.remove_bridge_files(sandbox)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    monkeypatch.setattr(cli, "game_pid", lambda: 1)
+    monkeypatch.setattr(cli, "run_effect", lambda *a: pytest.fail("no effect may run"))
+    state["idle_watcher"] = cli.os.getpid()
+    state["last_use"] = 0.0
+    assert cli.idle_sleep_step(state, 1000.0) is None
+    assert state["asleep"] and not (sandbox / cli.BRIDGE_GUI).exists()
+
+
+def test_a_replaced_watcher_stops(sandbox, monkeypatch):
+    state = {"target": "Mod", "idle_watcher": cli.os.getpid() + 1, "last_use": 0.0}
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    assert cli.idle_sleep_step(state, 1000.0) is None
+
+
+def test_note_use_starts_no_watcher_without_a_game(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: pytest.fail("no watcher without a game"))
+    cli.note_use(state)
+    assert state["last_use"] > 0 and "idle_watcher" not in state
+
+
+def test_idle_watcher_sleeps_the_bridge_when_the_game_is_gone(sandbox, monkeypatch):
+    """A game that the user starts later must not find an awake bridge."""
+    state = {}
+    cli.ensure_bridge(state)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    monkeypatch.setattr(cli, "run_effect", lambda *a: pytest.fail("no game, no effect"))
+    state["idle_watcher"] = cli.os.getpid()
+    state["last_use"] = 0.0
+    assert cli.idle_sleep_step(state, 1000.0) is None
+    assert state["asleep"] and bridge_files(sandbox) == [cli.REGISTRY]
+
+
+def test_quit_sleeps_the_bridge(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    cli.cmd_quit(argparse.Namespace(approved=True), state)
+    assert state["asleep"] and bridge_files(sandbox) == [cli.REGISTRY]
+
+
+def test_quiet_runs_once_per_game_process(sandbox, monkeypatch):
+    runs = []
+    monkeypatch.setattr(cli, "quiet_warnings", lambda st: runs.append(1))
+    state = {}
+    cli.quiet_once(7, state)
+    cli.quiet_once(7, state)
+    assert runs == [1]
+    cli.quiet_once(8, state)
+    assert runs == [1, 1]

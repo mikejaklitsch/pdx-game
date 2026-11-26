@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from pdx_game import markup
+from pdx_game import battlecmd, markup, savecmd
 
 STATE_DIR = Path.home() / ".local" / "state" / "pdx-game"
 PATHS_CACHE = STATE_DIR / "paths.json"
@@ -120,11 +120,11 @@ DEBUG_LOG = LOG_DIR / "debug.log"
 ERROR_LOG = LOG_DIR / "error.log"
 SAVE_DIR = USER_DIR / "save games"
 
-BRIDGE_GUI = "in_game/gui/agent_bridge.gui"
-CMD_GUI = "in_game/gui/agent_bridge_cmd.gui"
-REGISTRY = "in_game/gui/scripted_widgets/agent_bridge.txt"
-# A temporary copy of the vanilla lobby file. It exists only during a launch.
-LOBBY_GUI = "in_game/gui/multiplayer_lobby.gui"
+# pdx_utilities holds the bridge file paths, so pdx-deploy can protect the same files.
+# LOBBY_GUI is a temporary copy of the vanilla lobby file. It exists only during a launch.
+from pdx_utilities.constants import (BRIDGE_GUI, BRIDGE_CMD_GUI as CMD_GUI,
+                                     BRIDGE_REGISTRY as REGISTRY, BRIDGE_LOBBY_GUI as LOBBY_GUI,
+                                     BRIDGE_POPUP_GUIS as POPUP_GUIS)
 LOBBY_ANCHOR = "\t\t# start - MP when game already started and SP\n"
 
 # Lines 1-3 of a wrapped command are the guard; the caller's line 1 is file line 4.
@@ -344,6 +344,108 @@ widget = {{
 """
 
 
+# ---------------------------------------------------------------- popup auto-answer
+# A played game opens event windows and message popups, and each one pauses the game until the player
+# answers it. The bridge keeps copies of the two vanilla files that define these windows. Each copy has a
+# hidden widget at the root of every window. While the global variable AUTO_POPUPS_GLOBAL is set, the
+# widget answers its window every POPUP_RETRY seconds until the window closes. An event takes its default
+# option. A message takes OK, except the popups in POPUP_DECLINE, which ask for a decision that changes the
+# game (peace, loans); those are declined, so a test never accepts a peace by accident.
+AUTO_POPUPS_GLOBAL = "agent_auto_popups"
+POPUP_RETRY = 0.3
+POPUP_DECLINE = ("peace_message_popup", "ask_repay_loan_message_popup")
+POPUP_MARK = "# pdx-game popup copy"
+# A root block that holds a window: `window = {` or an instance of a window type such as `AgeEventWindow = {`
+POPUP_ROOT_RE = re.compile(r"^(?!template\b|types\b|type\b)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{\s*(#.*)?$")
+POPUP_NAME_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"')
+
+
+def brace_delta(line: str) -> int:
+    """Braces opened minus braces closed on one line. Braces in a string or a comment do not count."""
+    depth, quoted = 0, False
+    for ch in line:
+        if ch == '"':
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch == "#":
+            break
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+    return depth
+
+
+def popup_answer(window: str) -> str:
+    if window.endswith("_window"):
+        return "[EventWindow.SelectDefaultOption]"
+    return "[MessagePopup.OnDecline]" if window in POPUP_DECLINE else "[MessagePopup.OnAccept]"
+
+
+def popup_hook(window: str) -> str:
+    gate = f"GetGlobalVariable('{AUTO_POPUPS_GLOBAL}').IsSet"
+    if window.endswith("_window"):
+        # An event window can stay open for a moment after the click; do not click it twice
+        gate = f"And({gate}, Not(EventWindow.IsOptionClicked))"
+    return (f'\t# pdx-game: answers this window while {AUTO_POPUPS_GLOBAL} is set\n'
+            '\twidget = {\n\t\tname = "agent_auto_answer"\n\t\tsize = { 0 0 }\n'
+            f'\t\tvisible_at_creation = no\n\t\tvisible = "[{gate}]"\n'
+            "\t\tstate = { name = _show on_start = \"[PdxGuiWidget.TriggerAnimation('agent_auto_answer')]\" }\n"
+            f'\t\tstate = {{\n\t\t\tname = agent_auto_answer\n\t\t\tduration = {POPUP_RETRY}\n'
+            f'\t\t\ton_finish = "{popup_answer(window)}"\n\t\t\tnext = agent_auto_answer\n\t\t}}\n\t}}\n')
+
+
+def popup_copy_text(vanilla: str) -> tuple[str, list[str]]:
+    """A copy of a vanilla window file with the auto-answer hook after the name line of every root
+    window. Returns the text and the names of the hooked windows."""
+    out, hooked = [], []
+    depth, root, named = 0, False, False
+    for line in vanilla.splitlines(keepends=True):
+        if depth == 0:
+            root, named = bool(POPUP_ROOT_RE.match(line)), False
+        elif depth == 1 and root and not named:
+            m = POPUP_NAME_RE.match(line)
+            if m and (m.group(1).endswith("_window") or m.group(1).endswith("_popup")):
+                out.append(line)
+                if not line.endswith("\n"):
+                    out.append("\n")
+                out.append(popup_hook(m.group(1)))
+                hooked.append(m.group(1))
+                named = True
+                depth += brace_delta(line)
+                continue
+        out.append(line)
+        depth += brace_delta(line)
+    return f"{POPUP_MARK} (bridge v{BRIDGE_VERSION}). pdx-game writes and removes it.\n" + "".join(out), hooked
+
+
+def ensure_popup_copies(target: Path) -> list[str]:
+    """Write any missing or stale popup copy into the bridge mod. A file that the mod itself owns (no
+    copy marker) stays untouched, with a warning: the auto-answer then does not cover those windows."""
+    written = []
+    for rel in POPUP_GUIS:
+        vanilla = read_text(GAME_DIR / rel)
+        if vanilla is None:
+            continue
+        path = target / rel
+        current = read_text(path)
+        if current is not None and POPUP_MARK not in current.lstrip("﻿").split("\n", 1)[0]:
+            print(f"pdx-game: mod '{target.name}' has its own {rel}; popups from it are not auto-answered",
+                  file=sys.stderr)
+            continue
+        text = popup_copy_text(vanilla.lstrip("﻿"))[0]
+        if current != "﻿" + text:
+            write_bom(path, text)
+            written.append(rel)
+    return written
+
+
+def is_popup_copy(path: Path) -> bool:
+    text = read_text(path)
+    return text is not None and POPUP_MARK in text.lstrip("﻿").split("\n", 1)[0]
+
+
 NOOP_TEXT = "# pdx-game: no command pending.\n"
 
 
@@ -430,7 +532,78 @@ def locked_step(fn):
         try:
             return fn(state)
         finally:
+            note_use(state)
             save_state(state)
+
+
+# ---------------------------------------------------------------- idle auto-sleep
+# The awake bridge polls every few seconds, and each poll makes the game stutter.
+# So the bridge sleeps by itself when no pdx-game command used it for
+# IDLE_SLEEP seconds: a detached watcher does what `release` does (drop the
+# pause wishes, remove the bridge files). The next command wakes it as usual.
+# PDX_GAME_IDLE_SLEEP sets the seconds; 0 turns the auto-sleep off.
+IDLE_SLEEP = float(os.environ.get("PDX_GAME_IDLE_SLEEP", "120"))
+
+
+def note_use(state: dict) -> None:
+    """Record that a command used pdx-game now, and make sure a watcher counts
+    the idle time while the bridge is awake. Call it under the lock."""
+    state["last_use"] = time.time()
+    if IDLE_SLEEP <= 0 or state.get("asleep") or not state.get("target"):
+        return
+    pid = state.get("idle_watcher")
+    if pid and pid_alive(pid):
+        return
+    if game_pid() is None:
+        return
+    proc = subprocess.Popen([sys.executable, "-m", "pdx_game.cli", "idle-sleep"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    state["idle_watcher"] = proc.pid
+
+
+def idle_sleep_step(state: dict, now: float) -> float | None:
+    """One check of the idle watcher, under the lock. Returns the seconds to
+    wait before the next check, or None when the watcher can stop."""
+    if (state.get("idle_watcher") != os.getpid() or state.get("asleep") or IDLE_SLEEP <= 0
+            or not state.get("target")):
+        return None
+    left = state.get("last_use", 0) + IDLE_SLEEP - now
+    if left > 0:
+        return left
+    state.pop("idle_watcher", None)
+    if not (bridge_target(state) / BRIDGE_GUI).exists():
+        # The bridge files are gone (`remove`, or a deploy that does not keep them); an effect would put
+        # them back. Mark the bridge asleep only.
+        sleep_bridge(state)
+        return None
+    if game_pid() is None:
+        # The game quit or crashed. Sleep the bridge anyway: a game that the
+        # user starts later reads the files at start and polls for the whole
+        # session (2026-10-19: about 1200 error.log lines every 2 seconds).
+        sleep_bridge(state)
+        return None
+    try:
+        run_effect(RELEASE_EFFECT, 30, state)
+    except GameError:
+        pass  # the game did not answer; sleeping the bridge still stops the poll
+    record_wish(state, "release")
+    sleep_bridge(state)
+    return None
+
+
+def cmd_idle_sleep(args, state):
+    """Internal: the detached watcher that note_use starts."""
+    while True:
+        with CommandLock(wait=600):
+            st = load_state()
+            try:
+                wait = idle_sleep_step(st, time.time())
+            finally:
+                save_state(st)
+        if wait is None:
+            return 0
+        time.sleep(min(wait + 1, IDLE_SLEEP))
 
 
 # ---------------------------------------------------------------- game process
@@ -512,6 +685,7 @@ def ensure_bridge(state: dict, requested: str | None = None) -> list[str]:
     if not (target / CMD_GUI).exists():
         write_bom(target / CMD_GUI, CMD_IDLE_TEXT)
         repaired.append(CMD_GUI)
+    repaired += ensure_popup_copies(target)
     for run_file in (CMD_FILE, STOP_FILE):
         if read_text(run_file) is None:
             write_bom(run_file, NOOP_TEXT)
@@ -534,6 +708,11 @@ def remove_bridge_files(target: Path, keep: tuple[str, ...] = ()) -> list[str]:
     removed = []
     for rel in (BRIDGE_GUI, CMD_GUI, REGISTRY, LOBBY_GUI):
         if rel not in keep and (target / rel).exists():
+            (target / rel).unlink()
+            removed.append(rel)
+    # Only our own copies; a window file that the mod owns stays
+    for rel in POPUP_GUIS:
+        if rel not in keep and is_popup_copy(target / rel):
             (target / rel).unlink()
             removed.append(rel)
     return removed
@@ -747,8 +926,10 @@ def effect_variable_touch(body: str) -> str:
 
 def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], list[str]]:
     """Run an effect through the polling bridge. Returns (date, debug lines, error lines)."""
-    require_running()
+    pid = require_running()
     woke = ensure_awake(state)
+    if not woke:
+        quiet_once(pid, state)
     if woke:
         # The poll runs the command as soon as the game reloads the bridge
         timeout += WAKE_GRACE
@@ -807,10 +988,11 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file
     With nudge, a missing start marker means the game missed the reload, so
     the file is written again. nudge=False is for text without a start marker.
     """
-    require_running()
+    pid = require_running()
     if ensure_awake(state):
         # An empty effect proves that the game reloaded the bridge files
         run_effect("", WAKE_GRACE, state)
+    quiet_once(pid, state)
     target = bridge_target(state)
     cid = new_id()
     start_token = f"AGENT_CSTART {cid} "
@@ -985,43 +1167,155 @@ def cmd_poll(args, state):
           + (f"; requests {others}" if others else "") + ")")
 
 
-# ---------------------------------------------------------------- screenshot
-SHOT_PS1 = r"""param([string]$Out)
-Add-Type -AssemblyName System.Drawing
+# ---------------------------------------------------------------- screenshot and input
+# The game reads the mouse through raw input (SDL, RegisterRawInputDevices), so mouse
+# messages posted to its window do nothing, also with the window in front (tested
+# 2026-10-19). Only real input reaches it. Each input command therefore borrows the
+# cursor and the foreground window, acts, takes its screenshot while the game is in
+# front, and gives both back to the user (about half a second). A plain screenshot tries
+# PrintWindow first, which reads the window also when other windows cover it, and copies
+# the screen only when PrintWindow returns a black image.
+
+# PowerShell needs param() as the first statement, so each script puts its own
+# param line before this header.
+WIN_PS1_HEADER = r"""Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;
-public class PdxWin { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-[DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }
+public class PdxWin {
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
+  [StructLayout(LayoutKind.Sequential)] public struct P { public int X,Y; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out P p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  // SetForegroundWindow could not give focus back to the user's window, also
+  // with joined input; SwitchToThisWindow can (tested 2026-10-19).
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool alt);
+  // Windows lets only the foreground thread give the foreground away, so this
+  // thread joins the input of the current foreground window for the switch.
+  public static void Front(IntPtr target) {
+    uint me = GetCurrentThreadId();
+    uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+    bool joined = fg != 0 && fg != me && AttachThreadInput(me, fg, true);
+    SetForegroundWindow(target);
+    if (joined) { AttachThreadInput(me, fg, false); }
+  }
+}
 '@
 [PdxWin]::SetProcessDPIAware() | Out-Null
 $h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxWin+R
 [PdxWin]::GetWindowRect($h, [ref]$r) | Out-Null
 $w = $r.Ri - $r.L; $ht = $r.B - $r.T
-$bmp = New-Object System.Drawing.Bitmap $w, $ht
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+
+function Save-Screen([string]$Out) {
+  $bmp = New-Object System.Drawing.Bitmap $w, $ht
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+  $g.Dispose(); $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+}
 """
+
+SHOT_PS1 = "param([string]$Out)\n" + WIN_PS1_HEADER + r"""
+# PW_RENDERFULLCONTENT (2) reads a window that other windows cover. A window it
+# cannot read comes back black, so a grid of 81 pixels decides.
+$done = $false
+if (-not [PdxWin]::IsIconic($h)) {
+  $bmp = New-Object System.Drawing.Bitmap $w, $ht
+  $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+  $ok = [PdxWin]::PrintWindow($h, $dc, 2)
+  $g.ReleaseHdc($dc); $g.Dispose()
+  $lit = 0
+  for ($i = 1; $i -lt 10; $i++) { for ($j = 1; $j -lt 10; $j++) {
+    $c = $bmp.GetPixel([int]($w * $i / 10), [int]($ht * $j / 10))
+    if ($c.R + $c.G + $c.B -gt 30) { $lit++ } } }
+  if ($ok -and $lit -gt 5) { $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png); $done = $true; "printwindow" }
+  $bmp.Dispose()
+}
+if (-not $done) {
+  Save-Screen $Out
+  if ([PdxWin]::GetForegroundWindow() -eq $h) { "screen" } else { "screen-covered" }
+}
+"""
+
+INPUT_PS1 = ('param([string]$Mode = "hover", [int]$X = -1, [int]$Y = -1, [int]$Steps = 0, '
+             '[int]$Ctrl = 0, [int]$Shift = 0, [int]$Hold = 0, [string]$Shot = "", [int]$Keep = 0)\n'
+             + WIN_PS1_HEADER + r"""
+$cur = New-Object PdxWin+P; [PdxWin]::GetCursorPos([ref]$cur) | Out-Null
+$fg = [PdxWin]::GetForegroundWindow()
+if ($X -lt 0) { $X = [int]($w / 2); $Y = [int]($ht / 2) }
+try {
+  [PdxWin]::Front($h)
+  # Two moves: the game shows a tooltip only after the cursor moves onto the widget.
+  [PdxWin]::SetCursorPos($r.L + $X - 3, $r.T + $Y - 3) | Out-Null
+  Start-Sleep -Milliseconds 100
+  [PdxWin]::SetCursorPos($r.L + $X, $r.T + $Y) | Out-Null
+  Start-Sleep -Milliseconds 150
+  # Key down 0, key up 2. Ctrl 0x11, Shift 0x10.
+  if ($Ctrl) { [PdxWin]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero) }
+  if ($Shift) { [PdxWin]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero) }
+  if ($Ctrl -or $Shift) { Start-Sleep -Milliseconds 100 }
+  # Left button: down 0x0002, up 0x0004. Right button: down 0x0008, up 0x0010. Wheel 0x0800.
+  switch ($Mode) {
+    "left" {
+      [PdxWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+      [PdxWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero) }
+    "right" {
+      [PdxWin]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+      [PdxWin]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero) }
+    "wheel" {
+      $d = if ($Steps -gt 0) { 120 } else { -120 }
+      for ($i = 0; $i -lt [Math]::Abs($Steps); $i++) {
+        [PdxWin]::mouse_event(0x0800, 0, 0, $d, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120 } }
+  }
+  if ($Ctrl -or $Shift) { Start-Sleep -Milliseconds 100 }
+  if ($Shift) { [PdxWin]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
+  if ($Ctrl) { [PdxWin]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero) }
+  if ($Hold -gt 0) { Start-Sleep -Milliseconds $Hold }
+  if ($Shot) { Save-Screen $Shot }
+} finally {
+  # Give the cursor and the foreground window back.
+  if (-not $Keep) {
+    [PdxWin]::SetCursorPos($cur.X, $cur.Y) | Out-Null
+    if ($fg -ne [IntPtr]::Zero -and $fg -ne $h) { [PdxWin]::SwitchToThisWindow($fg, $true) }
+  }
+}
+""")
 
 
 def to_win(path: Path) -> str:
     return subprocess.run(["wslpath", "-w", str(path)], capture_output=True, text=True).stdout.strip()
 
 
-def screenshot(max_width: int | None) -> Path:
+def run_ps1(name: str, text: str, args: list[str], what: str) -> str:
+    """Write the script to WIN_TEMP when it changed, run it, return its output."""
     require_running()
     WIN_TEMP.mkdir(parents=True, exist_ok=True)
-    ps1 = WIN_TEMP / "shot.ps1"
-    if read_text(ps1) != SHOT_PS1:
-        ps1.write_text(SHOT_PS1, encoding="utf-8")
-    out = WIN_TEMP / f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png"
+    ps1 = WIN_TEMP / name
+    if read_text(ps1) != text:
+        ps1.write_text(text, encoding="utf-8")
     proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", to_win(ps1), "-Out", to_win(out)],
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", to_win(ps1)] + args,
         capture_output=True, text=True, cwd="/mnt/c")
-    if not out.exists():
-        raise GameError("screenshot failed: " + (proc.stderr or proc.stdout).strip()[:400])
+    if proc.returncode:
+        raise GameError(f"{what} failed: " + (proc.stderr or proc.stdout).strip()[:400])
+    return proc.stdout
+
+
+def new_shot_path() -> Path:
+    WIN_TEMP.mkdir(parents=True, exist_ok=True)
+    return WIN_TEMP / f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png"
+
+
+def shrink(out: Path, max_width: int | None) -> Path:
     if max_width:
         try:
             from PIL import Image
@@ -1034,120 +1328,57 @@ def screenshot(max_width: int | None) -> Path:
     return out
 
 
-ZOOM_PS1 = r"""param([int]$Steps)
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public class PdxZoom { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e); }
-'@
-[PdxZoom]::SetProcessDPIAware() | Out-Null
-$h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxZoom+R
-[PdxZoom]::GetWindowRect($h, [ref]$r) | Out-Null
-[PdxZoom]::SetForegroundWindow($h) | Out-Null
-[PdxZoom]::SetCursorPos([int](($r.L + $r.Ri) / 2), [int](($r.T + $r.B) / 2)) | Out-Null
-Start-Sleep -Milliseconds 150
-$d = if ($Steps -gt 0) { 120 } else { -120 }
-for ($i = 0; $i -lt [Math]::Abs($Steps); $i++) {
-  [PdxZoom]::mouse_event(0x0800, 0, 0, $d, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120 }
-# park the cursor on the top bar so no map tooltip covers the next screenshot
-[PdxZoom]::SetCursorPos([int](($r.L + $r.Ri) / 2), [int]($r.T + 50)) | Out-Null
-"""
+def screenshot(max_width: int | None) -> Path:
+    """Capture the game window. Covered windows work through PrintWindow; a
+    window PrintWindow cannot read is copied from the screen, with a warning
+    when other windows cover it."""
+    out = new_shot_path()
+    method = run_ps1("shot.ps1", SHOT_PS1, ["-Out", to_win(out)], "screenshot").strip()
+    if not out.exists():
+        raise GameError("screenshot failed: no image")
+    if method.endswith("screen-covered"):
+        print("warning: the game window is not in front and PrintWindow could not read it, "
+              "so the shot shows what covers it", file=sys.stderr)
+    return shrink(out, max_width)
 
 
-HOVER_PS1 = r"""param([int]$X, [int]$Y)
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public class PdxHover { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); }
-'@
-[PdxHover]::SetProcessDPIAware() | Out-Null
-$h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxHover+R
-[PdxHover]::GetWindowRect($h, [ref]$r) | Out-Null
-[PdxHover]::SetForegroundWindow($h) | Out-Null
-# Two moves: the game shows a tooltip only after the cursor moves onto the widget.
-[PdxHover]::SetCursorPos($r.L + $X - 3, $r.T + $Y - 3) | Out-Null
-Start-Sleep -Milliseconds 100
-[PdxHover]::SetCursorPos($r.L + $X, $r.T + $Y) | Out-Null
-"""
+def send_input(mode: str, x: int = -1, y: int = -1, steps: int = 0, ctrl: bool = False,
+               shift: bool = False, hold: float = 0.0, shot: bool = False, keep: bool = False,
+               max_width: int | None = None) -> Path | None:
+    """Real mouse input at (x, y) in window pixels (the pixels of a full-size
+    screenshot; -1 is the centre). mode: hover, left, right or wheel. The cursor
+    and the foreground window go back to the user afterwards, unless keep. With
+    shot, the screenshot is taken after hold seconds, before they go back."""
+    out = new_shot_path() if shot else None
+    args = ["-Mode", mode, "-X", str(x), "-Y", str(y), "-Steps", str(steps),
+            "-Ctrl", "1" if ctrl else "0", "-Shift", "1" if shift else "0",
+            "-Hold", str(int(hold * 1000)), "-Keep", "1" if keep else "0"]
+    if out:
+        args += ["-Shot", to_win(out)]
+    run_ps1("input.ps1", INPUT_PS1, args, mode)
+    if out:
+        if not out.exists():
+            raise GameError(f"{mode}: the screenshot failed")
+        return shrink(out, max_width)
+    return None
 
 
-def hover(x: int, y: int):
-    """Move the cursor to (x, y) in window pixels, the pixels of a full-size screenshot."""
-    require_running()
-    WIN_TEMP.mkdir(parents=True, exist_ok=True)
-    ps1 = WIN_TEMP / "hover.ps1"
-    if read_text(ps1) != HOVER_PS1:
-        ps1.write_text(HOVER_PS1, encoding="utf-8")
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", to_win(ps1), "-X", str(x), "-Y", str(y)],
-        capture_output=True, text=True, cwd="/mnt/c")
-    if proc.returncode:
-        raise GameError("hover failed: " + (proc.stderr or proc.stdout).strip()[:400])
+def hover(x: int, y: int, wait: float, shot: bool = True, keep: bool = False,
+          max_width: int | None = None) -> Path | None:
+    """Move the cursor to (x, y), wait for the tooltip and capture it."""
+    return send_input("hover", x, y, hold=wait, shot=shot, keep=keep, max_width=max_width)
 
 
-CLICK_PS1 = r"""param([int]$X, [int]$Y, [int]$Right)
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public class PdxClick { [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e); }
-'@
-[PdxClick]::SetProcessDPIAware() | Out-Null
-$h = (Get-Process eu5).MainWindowHandle; $r = New-Object PdxClick+R
-[PdxClick]::GetWindowRect($h, [ref]$r) | Out-Null
-[PdxClick]::SetForegroundWindow($h) | Out-Null
-[PdxClick]::SetCursorPos($r.L + $X - 3, $r.T + $Y - 3) | Out-Null
-Start-Sleep -Milliseconds 100
-[PdxClick]::SetCursorPos($r.L + $X, $r.T + $Y) | Out-Null
-Start-Sleep -Milliseconds 150
-# Left button: down 0x0002, up 0x0004. Right button: down 0x0008, up 0x0010.
-$down = if ($Right) { 0x0008 } else { 0x0002 }
-[PdxClick]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 80
-[PdxClick]::mouse_event($down * 2, 0, 0, 0, [UIntPtr]::Zero)
-"""
-
-
-def click(x: int, y: int, right: bool):
-    """Click at (x, y) in window pixels, the pixels of a full-size screenshot."""
-    require_running()
-    WIN_TEMP.mkdir(parents=True, exist_ok=True)
-    ps1 = WIN_TEMP / "click.ps1"
-    if read_text(ps1) != CLICK_PS1:
-        ps1.write_text(CLICK_PS1, encoding="utf-8")
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", to_win(ps1), "-X", str(x), "-Y", str(y), "-Right", "1" if right else "0"],
-        capture_output=True, text=True, cwd="/mnt/c")
-    if proc.returncode:
-        raise GameError("click failed: " + (proc.stderr or proc.stdout).strip()[:400])
+def click(x: int, y: int, right: bool, ctrl: bool = False, shift: bool = False, wait: float = 0.5,
+          shot: bool = False, keep: bool = False, max_width: int | None = None) -> Path | None:
+    """Click at (x, y) in window pixels, with Ctrl or Shift held when asked."""
+    return send_input("right" if right else "left", x, y, ctrl=ctrl, shift=shift, hold=wait,
+                      shot=shot, keep=keep, max_width=max_width)
 
 
 def zoom(steps: int):
-    """Scroll the mouse wheel over the centre of the game window.
-    Positive steps zoom in. The game window takes focus."""
-    require_running()
-    WIN_TEMP.mkdir(parents=True, exist_ok=True)
-    ps1 = WIN_TEMP / "zoom.ps1"
-    if read_text(ps1) != ZOOM_PS1:
-        ps1.write_text(ZOOM_PS1, encoding="utf-8")
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", to_win(ps1), "-Steps", str(steps)],
-        capture_output=True, text=True, cwd="/mnt/c")
-    if proc.returncode:
-        raise GameError("zoom failed: " + (proc.stderr or proc.stdout).strip()[:400])
+    """Scroll the mouse wheel over the centre of the game window. Positive steps zoom in."""
+    send_input("wheel", steps=steps)
 
 
 # ---------------------------------------------------------------- playsets
@@ -1468,11 +1699,20 @@ def cmd_load(args, state):
     start_game(LAUNCH_ARGS + ["-continuelastsave"], args.timeout, state)
     # -continuelastsave opens the lobby on the save with no country selected. With --observe the lobby's
     # Observe button picks observer mode before Start; without it, Start takes the save's preselected country.
-    press_lobby_start(state, LOBBY_OBSERVE_CALLS if args.observe else LOBBY_START_CALLS)
+    in_game = player_in_game(state)
+    if not in_game:
+        press_lobby_start(state, LOBBY_OBSERVE_CALLS if args.observe else LOBBY_START_CALLS)
     # The game runs at the default speed 3 once the lobby closes; hold it before anything else
     set_pause_wish("agent_want_pause", 30, state)
     if args.observe:
-        print("entered observer mode (lobby Observe)", flush=True)
+        if in_game:
+            # No lobby, so no Observe button: the console command enters observer mode
+            run_console(["observe"], 60, state)
+            print("entered observer mode", flush=True)
+        else:
+            print("entered observer mode (lobby Observe)", flush=True)
+    elif not getattr(args, "keep_popups", False):
+        set_auto_popups(True, state)
     # The engine repeats its variable warnings after every command that follows; silence them first.
     quiet_warnings(state)
     set_pause_wish("agent_want_pause", 30, state)
@@ -1578,6 +1818,26 @@ def lint_gate():
     print(f"lint passed: {p.name}", flush=True)
 
 
+EU5_APP_ID = "3450310"
+
+
+def steam_exe() -> Path | None:
+    """steam.exe of the Steam library that holds the game (<steam>/steamapps/common/<game>/binaries)."""
+    exe = GAME_BIN.parent.parent.parent.parent / "steam.exe"
+    return exe if exe.is_file() else None
+
+
+def launch_command(argv: list[str]) -> list[str]:
+    """Start the game through Steam when the game sits in a Steam library. A direct start of eu5.exe
+    does not initialize Steam: the game then cannot verify the DLC that the store backend checks
+    (Sacred Sites, Fate of the Phoenix) and turns them off in every playset in playsets.json.
+    Steam adds the game's own launch options in front of argv."""
+    exe = steam_exe()
+    if exe is None:
+        return ["cmd.exe", "/c", "start", "", "/D", to_win(GAME_BIN), "eu5.exe", *argv]
+    return ["cmd.exe", "/c", "start", "", to_win(exe), "-applaunch", EU5_APP_ID, *argv]
+
+
 def start_game(argv: list[str], timeout: float, state: dict) -> str:
     """Start eu5.exe with argv, record the launch and wait for the bridge to ack.
     Returns the game date of the ack."""
@@ -1592,8 +1852,7 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
               + f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
               "}\n")
     dtail = LogTail(DEBUG_LOG)
-    subprocess.run(["cmd.exe", "/c", "start", "", "/D", to_win(GAME_BIN), "eu5.exe", *argv],
-                   cwd="/mnt/c", capture_output=True)
+    subprocess.run(launch_command(argv), cwd="/mnt/c", capture_output=True)
     launches = [t for t in state.get("launches", []) if time.time() - t < 86400]
     launches.append(time.time())
     state["launches"] = launches
@@ -1612,6 +1871,15 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
     date = parse_ack(text, token)
     print(f"bridge up after {time.time() - t0:.0f} s, date {date}", flush=True)
     return date
+
+
+def player_in_game(state: dict) -> bool:
+    """True when a player country exists, so the game started without a lobby.
+    Since the 1.4.1 patch (2026-10-13) -play=<TAG> starts the game directly as that country;
+    before, it opened the lobby first. A lobby has no player country yet."""
+    _, lines, _ = run_effect('if = { limit = { any_country = { is_ai = no } } debug_log = "AGENT_IN_GAME" }',
+                             30, state)
+    return any("AGENT_IN_GAME" in ln for ln in lines)
 
 
 def press_lobby_start(state: dict, calls: list[str] = LOBBY_START_CALLS) -> None:
@@ -1652,19 +1920,30 @@ def cmd_launch(args, state):
     ensure_bridge(state)
     # -observe starts a hands-off mode that overrides pause, also a manual click.
     # The lobby route enters the same observer mode as the Observe button.
-    argv = LAUNCH_ARGS + (["-observe"] if args.observe_flag else LOBBY_ARGS)
+    # --play TAG plays that country: the same lobby route, but no observer mode afterwards.
+    lobby_args = [f"-play={args.play.upper()}"] if args.play else LOBBY_ARGS
+    argv = LAUNCH_ARGS + (["-observe"] if args.observe_flag else lobby_args)
     start_game(argv, args.timeout, state)
     if args.observe_flag:
         if not args.running:
             print("WARNING: pause does not hold under -observe; the game keeps running")
         return
-    press_lobby_start(state)
+    if player_in_game(state):
+        print("no lobby: the game started as the -play country", flush=True)
+    else:
+        press_lobby_start(state)
     # The game runs at the default speed 3 once the lobby closes; hold it before anything else
     set_pause_wish("agent_want_pause", 30, state)
-    run_console(["observe"], 60, state)
-    print("entered observer mode", flush=True)
-    # The engine repeats its variable warnings after every command that follows; silence them first.
-    quiet_warnings(state)
+    if args.play:
+        print(f"playing as {args.play.upper()}", flush=True)
+        if not getattr(args, "keep_popups", False):
+            set_auto_popups(True, state)
+    else:
+        run_console(["observe"], 60, state)
+        print("entered observer mode", flush=True)
+    # The engine repeats its variable warnings after every command that follows. The first bridge
+    # command of this game already silenced them (quiet_once); this call only covers a failure there.
+    quiet_once(require_running(), state)
     # The speed goes first, so the game never runs at the default speed 3
     run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], 30, state)
     # The date is frozen in the lobby too, so only a moving date proves the start.
@@ -1685,12 +1964,43 @@ def cmd_launch(args, state):
             raise GameError("the date did not move after unpause ({}-{:02d}-{:02d}); take a screenshot".format(*now))
         last = now
     shown = "{}-{:02d}-{:02d}".format(*now)
+    kind = f"played game ({args.play.upper()})" if args.play else "observer game"
     if args.running:
-        print(f"observer game running at {shown}", flush=True)
+        print(f"{kind} running at {shown}", flush=True)
         return
     set_pause_wish("agent_want_pause", 30, state)
     run_gui_calls([f"[OnSetGameSpeed('(int32){args.speed}')]"], 30, state)
-    print(f"observer game started; paused at {shown}, speed {args.speed}", flush=True)
+    print(f"{kind} started; paused at {shown}, speed {args.speed}", flush=True)
+
+
+def set_auto_popups(on: bool, state: dict) -> None:
+    """Switch the popup auto-answer of the bridge copies on or off. The switch is a global variable, so it
+    lives in the game and in its saves, and needs no reload."""
+    body = (f"set_global_variable = {{ name = {AUTO_POPUPS_GLOBAL} value = yes }}" if on
+            else f"remove_global_variable = {AUTO_POPUPS_GLOBAL}")
+    run_effect(body, 30, state)
+    print("popups: auto-answered (events take the default option, messages OK, peace and loan offers declined)"
+          if on else "popups: left for the player", flush=True)
+
+
+def cmd_popups(args, state):
+    target = bridge_target(state)
+    if args.mode == "status":
+        _, lines, _ = run_effect(f'if = {{ limit = {{ has_global_variable = {AUTO_POPUPS_GLOBAL} }} '
+                                 f'debug_log = "AGENT_POPUPS on" }}', 30, state)
+        on = any("AGENT_POPUPS on" in ln for ln in lines)
+        copies = [rel for rel in POPUP_GUIS if is_popup_copy(target / rel)]
+        print(f"popups: {'auto-answered' if on else 'left for the player'}; "
+              f"hooked files in mod '{target.name}': {', '.join(copies) if copies else 'none'}")
+        return
+    set_auto_popups(args.mode == "on", state)
+
+
+def quit_sleeps_bridge(state: dict) -> None:
+    """Sleep the bridge when no game runs. The next game then starts without
+    the poll; `launch` writes the bridge back before it starts the game."""
+    if state.get("target") and not state.get("asleep"):
+        sleep_bridge(state)
 
 
 def cmd_quit(args, state):
@@ -1699,11 +2009,13 @@ def cmd_quit(args, state):
     pid = game_pid()
     write_bom(CMD_FILE, NOOP_TEXT)
     if not pid:
+        quit_sleeps_bridge(state)
         print("the game is not running")
         return
     subprocess.run(["taskkill.exe", "/F", "/PID", str(pid)], capture_output=True, cwd="/mnt/c")
     for _ in range(20):
         if not game_pid():
+            quit_sleeps_bridge(state)
             print(f"game stopped (pid {pid})")
             return
         time.sleep(0.5)
@@ -1800,6 +2112,19 @@ def quiet_warnings(state: dict) -> None:
           + (f"; kept {len(keep)} that the mod uses: {', '.join(sorted(keep))}" if keep else ""), flush=True)
 
 
+def quiet_once(pid: int, state: dict) -> None:
+    """Run quiet_warnings once per game process. `launch` quiets its own game,
+    but a game that the user started never got it, so every bridge command
+    there logged the full warning lists again (2026-10-19)."""
+    if state.get("quiet_pid") == pid:
+        return
+    state["quiet_pid"] = pid
+    try:
+        quiet_warnings(state)
+    except GameError as e:
+        print(f"pdx-game: could not silence the variable warnings: {e}", file=sys.stderr)
+
+
 def cmd_quiet(args, state):
     quiet_warnings(state)
 
@@ -1826,15 +2151,16 @@ def cmd_pause(args, state):
         print("error.log:\n  " + "\n  ".join(errors))
 
 
+RELEASE_EFFECT = (DISARM
+                  + "if = { limit = { has_global_variable = agent_want_pause } remove_global_variable = agent_want_pause }\n"
+                  "if = { limit = { has_global_variable = agent_want_unpause } remove_global_variable = agent_want_unpause }")
+
+
 def cmd_release(args, state):
     """Drop both pause wishes, so the bridge stops pressing pause and the
     player controls it again. pause/unpause/launch set a wish again. Then the
     bridge sleeps, unless --keep-bridge. `sleep` is the same command."""
-    date, _, errors = run_effect(
-        DISARM
-        + "if = { limit = { has_global_variable = agent_want_pause } remove_global_variable = agent_want_pause }\n"
-        "if = { limit = { has_global_variable = agent_want_unpause } remove_global_variable = agent_want_unpause }",
-        args.timeout, state)
+    date, _, errors = run_effect(RELEASE_EFFECT, args.timeout, state)
     record_wish(state, "release")
     if getattr(args, "keep_bridge", False):
         print(f"released at {date}; the player controls pause")
@@ -2472,15 +2798,31 @@ def cmd_select(args, state):
 
 
 def cmd_hover(args, state):
-    hover(args.x, args.y)
-    time.sleep(args.wait)
-    print(f"cursor at {args.x},{args.y} (window pixels)")
+    out = hover(args.x, args.y, args.wait, shot=not args.keep, keep=args.keep, max_width=args.max_width)
+    if args.keep:
+        print(f"cursor at {args.x},{args.y} (window pixels); the cursor and focus stay with the game")
+    else:
+        print(out)
 
 
 def cmd_click(args, state):
-    click(args.x, args.y, args.right)
-    time.sleep(args.wait)
-    print(f"{'right' if args.right else 'left'} click at {args.x},{args.y} (window pixels)")
+    out = click(args.x, args.y, args.right, ctrl=args.ctrl, shift=args.shift, wait=args.wait,
+                shot=args.shot, keep=args.keep, max_width=args.max_width)
+    mods = "".join(m for m, on in (("ctrl+", args.ctrl), ("shift+", args.shift)) if on)
+    print(f"{mods}{'right' if args.right else 'left'} click at {args.x},{args.y} (window pixels)")
+    if out:
+        print(out)
+
+
+def cmd_action(args, state):
+    # PerformGenericAction takes no actor or target: it runs the action as a
+    # click on a plain action button, which opens its picker when it has one.
+    if not re.fullmatch(r"[A-Za-z0-9_]+", args.key):
+        raise GameError("an action key uses letters, digits and '_' only")
+    # Without .Self the call does not convert (tested 2026-10-19).
+    date, errors = run_gui_calls([f"[PerformGenericAction(GetGenericAction('{args.key}').Self)]"],
+                                 args.timeout, state)
+    print_gui_result(date, errors)
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="pdx-game", description=__doc__.split("\n\n")[0])
@@ -2497,9 +2839,12 @@ def main(argv=None):
     p = add("inject", cmd_inject, "write the bridge into a local mod of the active playset")
     p.add_argument("--mod", help="mod folder name (default: first local enabled mod)")
     add("remove", cmd_remove, "delete the bridge files")
-    p = add("watch", cmd_watch, "re-inject the bridge whenever a deploy removes it")
+    p = add("watch", cmd_watch, "re-inject the bridge whenever something removes it")
     p.add_argument("--duration", type=float, default=3600)
-    p = add("launch", cmd_launch, "start a new observer game and pause it", timeout=600)
+    p = add("launch", cmd_launch, "start a new observer game (or, with --play, a played game) and pause it",
+            timeout=600)
+    p.add_argument("--play", metavar="TAG",
+                   help="play this country instead of observing, to test GUI that needs a player (example: FRA)")
     p.add_argument("--approved", action="store_true", help="the user approved this launch")
     p.add_argument("--reason", help="why a restart is needed within the cooldown")
     p.add_argument("--running", action="store_true", help="leave the game unpaused")
@@ -2511,6 +2856,9 @@ def main(argv=None):
                    help="skip the pdx-lint check on the dev mod in the working directory")
     p.add_argument("--playset", help="push the current playset, then make this playset active before the launch "
                    "(playset pop restores the old one)")
+    p.add_argument("--keep-popups", action="store_true",
+                   help="with --play: leave event windows and message popups for the player to answer "
+                   "(default: the bridge answers them, so they never stop the clock)")
     p = add("load", cmd_load, "start the game on an existing save, enter observer mode and pause it", timeout=1800)
     p.add_argument("save", help="save file name in 'save games', with or without .eu5")
     p.add_argument("--playset", help="push the current playset, then make this playset active before the load")
@@ -2519,6 +2867,12 @@ def main(argv=None):
                    help="game speed to set after the load (OnSetGameSpeed value); default 5, the fastest")
     p.add_argument("--observe", action=argparse.BooleanOptionalAction, default=True,
                    help="run the console command observe after the load (default: yes)")
+    p.add_argument("--keep-popups", action="store_true",
+                   help="with --no-observe: leave event windows and message popups for the player to answer")
+    p = add("popups", cmd_popups, "answer event windows and message popups automatically in a played game, "
+            "or leave them to the player")
+    p.add_argument("mode", choices=["on", "off", "status"],
+                   help="on: events take the default option, messages OK, peace and loan offers are declined")
     ps = sub.add_parser("playset", help="list, activate, create, push and pop playsets in playsets.json",
                         description="List, activate, create, push and pop playsets. "
                         "The commands that change files refuse while the game runs.")
@@ -2586,6 +2940,8 @@ def main(argv=None):
     q = svs.add_parser("prune", help="send the saves marked delete to the Recycle Bin (needs --approved)")
     q.set_defaults(fn=cmd_saves_prune)
     q.add_argument("--approved", action="store_true", help="the user approved this prune")
+    savecmd.register(sub, SAVE_DIR)
+    battlecmd.register(sub)
     p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there and save when named", timeout=3600)
     p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="a date like 1342-01-01, or a span like +30d, +6m or +2y that counts from the "
                    "checkpoint before it (the first from today); :NAME saves there")
@@ -2618,15 +2974,32 @@ def main(argv=None):
     p.add_argument("calls", nargs="+", help="one argument per call; the brackets are optional")
     p = add("select", cmd_select, "open the location window of a location", timeout=60)
     p.add_argument("location", help="location key, e.g. paris")
-    p = add("hover", cmd_hover, "move the cursor to window pixels, so the next screenshot shows a tooltip")
+    p = add("hover", cmd_hover, "point at window pixels, capture the tooltip and print the PNG path. "
+            "The cursor and the foreground window go back to the user")
     p.add_argument("x", type=int)
     p.add_argument("y", type=int)
     p.add_argument("--wait", type=float, default=1.0, help="seconds to wait for the tooltip")
-    p = add("click", cmd_click, "click at window pixels; --right gives a map order to the selected unit")
+    p.add_argument("--keep", action="store_true",
+                   help="leave the cursor and focus on the game and take no shot (the old behaviour)")
+    p.add_argument("--max-width", type=int, default=1600)
+    p = add("click", cmd_click, "click at window pixels; --right gives a map order to the selected unit. "
+            "The cursor and the foreground window go back to the user")
     p.add_argument("x", type=int)
     p.add_argument("y", type=int)
     p.add_argument("--right", action="store_true", help="right button")
+    p.add_argument("--ctrl", action="store_true", help="hold Ctrl during the click")
+    p.add_argument("--shift", action="store_true", help="hold Shift during the click")
     p.add_argument("--wait", type=float, default=0.5, help="seconds to wait after the click")
+    p.add_argument("--shot", action="store_true",
+                   help="capture the window after the wait, before the cursor goes back; prints the PNG path")
+    p.add_argument("--keep", action="store_true", help="leave the cursor and focus on the game")
+    p.add_argument("--max-width", type=int, default=1600)
+    p = add("action", cmd_action, "run a generic action as the player, as a click on a plain action "
+            "button (no recipient or target; an action with a picker opens it)", timeout=60)
+    p.add_argument("key", help="generic action key, e.g. call_parliament")
+
+    add("idle-sleep", cmd_idle_sleep, "internal: sleep the bridge after IDLE_SLEEP idle seconds "
+        "(started by every command; PDX_GAME_IDLE_SLEEP=0 turns it off)")
 
     args = ap.parse_args(argv)
     try:
@@ -2639,6 +3012,7 @@ def main(argv=None):
             try:
                 return args.fn(args, state) or 0
             finally:
+                note_use(state)
                 save_state(state)
     except Timeout as e:
         print(f"timeout: {e}", file=sys.stderr)
@@ -2648,7 +3022,7 @@ def main(argv=None):
         return 1
 
 
-UNLOCKED = {"watch", "run-to", "stall-watch", "saves"}
+UNLOCKED = {"watch", "run-to", "stall-watch", "saves", "savedata", "battle-sim", "idle-sleep"}
 
 
 if __name__ == "__main__":

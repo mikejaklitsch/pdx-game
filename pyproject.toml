@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Drive a running EU5 game from scripts: console commands, effects, pause, screenshots"
 requires-python = ">=3.10"
 readme = "README.md"
+dependencies = ["pdx-utilities @ git+https://github.com/mikejaklitsch/pdx-utilities.git"]
 
 [project.scripts]
 pdx-game = "pdx_game.cli:main"

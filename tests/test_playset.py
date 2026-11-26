@@ -151,8 +151,13 @@ def test_create_copies_mods_and_dlc_and_is_not_active(user):
 
 def test_create_applies_dlc_and_mod_changes(user, tmp_path, monkeypatch):
     data = read_playsets(user)
-    source = next(ps for ps in data["playsets"]
-                  if len(ps["orderedListMods"]) >= 2 and len(ps["DLC"]) >= 2)
+    source = next((ps for ps in data["playsets"]
+                   if len(ps["orderedListMods"]) >= 2 and len(ps["DLC"]) >= 2), None)
+    if source is None:
+        # The real file can hold only single-mod playsets; give the copy one with two mods.
+        source = next(ps for ps in data["playsets"] if ps["orderedListMods"] and len(ps["DLC"]) >= 2)
+        source["orderedListMods"].append({"path": "C:/pdx-test/second mod/", "isEnabled": True})
+        (user / "playsets.json").write_text(json.dumps(data, indent="\t"), encoding="utf-8")
     dlc_on = source["DLC"][0]["paradoxAppId"]
     dlc_off = source["DLC"][1]["paradoxAppId"]
     removed = source["orderedListMods"][0]["path"]

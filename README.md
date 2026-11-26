@@ -65,7 +65,8 @@ pdx-game inject            # writes the bridge into the first local enabled mod
 The game reads the bridge's widget registry only at startup. Restart the game
 once after the first `inject`. After that, the bridge survives hot reloads.
 
-If a mod deploy script wipes the mod folder, run `pdx-game watch` in a second
+`pdx-deploy` keeps the bridge files, in a plain deploy and with `--full`. If
+another deploy script wipes the mod folder, run `pdx-game watch` in a second
 terminal. It puts the bridge back every 2 seconds.
 
 ## Commands
@@ -81,7 +82,7 @@ terminal. It puts the bridge back every 2 seconds.
 | `playset push` / `playset pop` | Save the active playset name and `continue_game.json` on a stack in the pdx-game state, or restore the newest entry byte for byte |
 | `playset create <name> --from <existing>` | Copy a playset under a new name, not active. `--dlc-on ID`, `--dlc-off ID`, `--add-mod PATH_OR_NAME` and `--remove-mod PATH_OR_NAME` change the copy. A mod name matches a folder name, metadata name or metadata id of a local or workshop mod |
 | `quit --approved` | Kill the game process |
-| `quiet` | Silence the engine's repeated variable warnings for names the dev mod does not use (`launch` runs it). Warnings for names the mod's own, non-generated files use stay visible and are listed |
+| `quiet` | Silence the engine's repeated variable warnings for names the dev mod does not use. The first bridge command in each game process runs it, also in a game that the user started. Warnings for names the mod's own, non-generated files use stay visible and are listed |
 | `effect '<script>'` | Run an effect. Also takes a file path, or `-` for stdin. Prints its `debug_log` lines (with the continuation lines of multi-line text) and any error.log lines. `--decode` strips text markup and expands `STRINGPAIRLIST` tooltip bodies, so a breakdown such as `[THIS.GetPop.GetGoodsInformation]` prints its factor lines |
 | `console <cmd> [<cmd> ...]` | Run console commands, one argument per command |
 | `pause` / `unpause` | Pause or unpause, and keep that state |
@@ -96,12 +97,15 @@ terminal. It puts the bridge back every 2 seconds.
 | `saves prune [--approved]` | Without `--approved`, list the saves marked delete and their total. With it, send them to the Windows Recycle Bin and drop their rows. It never touches a save outside the manifest. `launch` and `load` warn when the save folder passes 20 GB |
 | `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause there and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so the timer always starts before the first day passes. run-to never slows down to hit an exact day. Speed 5 has no tick cap, so there the GUI sees the expired timer late and the pause lands some days after the target; the stop line prints the real date. For an exact day, pass `--speed 4` (capped at 5 days a second) for that run. Each checkpoint sets the speed again. After the pause, a bridge widget runs `run/agent_stop.txt` once, and its log line ends the wait at once. While the game runs, run-to reads the date only every `--poll` seconds (default 30), to see that no other command took control; two reads at or after the target also end the wait if the marker is missed. The command reads the date from script (`current_year`/`current_month`/`current_day`) to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
 | `stall-watch` | Report once when the game date stops while unpause is wanted. See [Stall watch](#stall-watch) |
+| `popups on\|off\|status` | Answer event windows and message popups in a played game. See [Popups](#popups) |
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
-| `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path |
+| `screenshot [--at <location>] [--zoom N]` | Capture the game window; prints the PNG path. It reads the window with PrintWindow, so other windows may cover the game. Only when PrintWindow returns a black image does it copy the screen, with a warning when the game is covered |
 | `goto <location>` / `zoom N` | Move the camera, or scroll the mouse wheel over the map |
 | `select <location>` | Open the location window of a location |
 | `gui '<call>' [...]` | Run GUI data functions in order, e.g. `"[SetMapMode('development')]"` or `"[OpenLateralView('country_culture')]"`. It runs actions and does not print return values (see Notes) |
-| `hover X Y` | Move the cursor to window pixels (the pixels of a full-size screenshot), so the next screenshot shows that tooltip |
+| `hover X Y [--wait S] [--keep]` | Point at window pixels (the pixels of a full-size screenshot), wait for the tooltip, capture it and print the PNG path. See [Mouse input](#mouse-input). `--keep` leaves the cursor on the game and takes no shot |
+| `click X Y [--right] [--ctrl] [--shift] [--wait S] [--shot] [--keep]` | Click at window pixels, with Ctrl or Shift held when asked. `--shot` captures the window after the wait. See [Mouse input](#mouse-input) |
+| `action KEY` | Run a generic action as the player, as a click on a plain action button: `PerformGenericAction`. It passes no recipient or target, so an action with a picker opens its window |
 | `inject` / `remove` / `watch` | Manage the bridge files |
 
 Examples:
@@ -112,7 +116,8 @@ pdx-game effect my_test.txt
 pdx-game console "observe"
 pdx-game screenshot --at paris --zoom 5
 pdx-game select paris                       # open the location window
-pdx-game hover 150 677 && pdx-game screenshot  # capture a tooltip
+pdx-game hover 150 677                       # capture a tooltip
+pdx-game click 50 698 --ctrl --shot          # ctrl+click, then capture
 pdx-game gui "[SetMapMode('development')]"
 ```
 
@@ -120,6 +125,67 @@ pdx-game gui "[SetMapMode('development')]"
 your game without asking. The `playset` commands that change files refuse while
 the game runs, because the game reads `playsets.json` at start and can write it back. `launch` also refuses a second launch within 10
 minutes unless you pass `--reason "..."`.
+
+## Save data
+
+`pdx-game savedata` reads EU5 text saves offline. It needs no running game.
+
+| Command | What it prints |
+|---|---|
+| `savedata sections SAVE` | the top-level sections and their sizes |
+| `savedata record SAVE SECTION ID [--block KEY]` | one database record (e.g. a country), or one block of it |
+| `savedata queues SAVE [--tag TAG ...] [--top N] [--kind building\|road\|all]` | AI building queues, highest utility first, in engine units (saved value / 2^30) |
+| `savedata constructions SAVE [--since OLD] [--builder country\|estate\|all] [--list]` | running constructions: builder, building type, location |
+| `savedata starts OLD NEW [--tag TAG ...] [--list]` | new country constructions and their rank in the older save's queue |
+| `savedata buildings SAVE [--type TYPE ...] [--tag TAG ...] [--by-country]` | building counts and levels by type, optionally per owner |
+| `savedata ai SAVE [--tag TAG ...] [--list]` | AI memory: saving mode, building AI update and clear days, governor (proximity) candidate and its road path |
+| `savedata countries SAVE [--tag TAG ...] [--sort KEY] [--top N]` | gold, tax base, loan capacity, income, expense, balance, queue size and AI personality per landed country |
+
+`SAVE` is a name in `save games` or a path. `--json` prints JSON. The first command on a save indexes its sections
+(about 40 s for a 660 MB save); the index is cached in `~/.cache/pdx-game/save-index`. Records are parsed with
+`pdx_utilities.script_parser`. The Python API is `pdx_game.savefile` (`SaveFile`, `tags`, `queues`, `buildings`,
+`constructions`, `countries`, `locations`, `markets`, `tax_base`, `economy`, `ai_memory`, `block`, `parse`, `to_py`).
+`economy` gives each country's current `rank` (the last entry of `country_rank_history`); `constructions` gives the
+gold paid so far (`spent`); `markets` gives each market's goods with price, supply, demand and demand by source.
+
+## Battle simulator
+
+`pdx-game battle-sim` runs the EU5 1.4 land battle simulator offline. It needs no running game. The code in
+`pdx_game/battle` is vendored from Specialized Urban Locations (`tools/eu5_battle.py`, `stat_scraper.py`,
+`fe_core.py`). It follows the engine day loop, initiative, reserves, damage chain and end rules in engine fixed point.
+
+| Command | What it does |
+|---|---|
+| `battle-sim --example` | print an example scenario JSON |
+| `battle-sim SCENARIO [--runs N] [--seed N] [--log]` | run one battle (with `--log`, the day-by-day log) or N battles and print the averages |
+| `--vanilla` | vanilla files only. Without it, the mod in the working directory (or `--mod PATH`) loads over vanilla |
+| `--vanilla-ref REF` | vanilla-tracker commit for the vanilla files (default 1.4.0-beta); `install` reads the D: install |
+| `--overcrowding` | turn on SUL overcrowding. It is off by default, and it needs a mod with the SUL caps |
+| `--define NS.KEY=VALUE` | override a define after the files load; a bare `KEY` means `NCombat.KEY`. Repeatable |
+| `--no-ai-retreat`, `--flank-rule user\|engine` | turn off the AI retreat rules; choose the flank attack rule |
+
+Unit stats are scraped from the unit and category files at each run. Vanilla files from a tracker commit are cached
+in `~/.cache/pdx-game/vanilla`. The Python API is `pdx_game.battle.sim` (`Battle`, `Defines`, `load_defines`,
+`load_config`, `summarize`).
+
+## Popups
+
+A played game (`launch --play`, or `load --no-observe`) opens event windows and message popups. Each one
+stops the clock until someone answers it. The bridge mod holds copies of the vanilla `eventwindow.gui` and
+`messages.gui`. Each copy has a hidden widget at the root of every window, and the widget answers its window
+while the global variable `agent_auto_popups` is set:
+
+- an event takes its default option;
+- a message takes OK;
+- a peace offer or a loan request is declined, so a test does not accept a peace by accident.
+
+`launch --play` and `load --no-observe` switch it on. `--keep-popups` leaves the windows to the player.
+`pdx-game popups off` and `popups on` switch it in a running game with no reload, and `popups status`
+reports the switch and the hooked files. The switch is a global variable, so it is also stored in saves.
+
+The copies follow the bridge: `remove` and the idle sleep delete them, and the next command writes them back.
+If the bridge mod has its own `eventwindow.gui` or `messages.gui`, pdx-game leaves that file alone and warns
+that those windows are not answered.
 
 ## Stall watch
 
@@ -197,6 +263,22 @@ rewrite costs a hot reload.
 
 ## Bridge sleep
 
+The bridge also sleeps by itself. Every pdx-game command records the time of
+use and makes sure one detached watcher (`pdx-game idle-sleep`, internal)
+runs while the bridge is awake. When no command used the bridge for 120
+seconds, the watcher does what `release` does: it drops the pause wishes and
+removes the bridge files. Long commands (run-to, stall-watch) record a use at
+each step, so they keep it awake. `PDX_GAME_IDLE_SLEEP=<seconds>` changes the
+delay; `0` turns the auto-sleep off. If the bridge files are already gone (a
+`remove`, or a deploy that does not keep them), the watcher only marks the bridge asleep and never puts
+the files back.
+
+The bridge also sleeps when no game runs: `quit` sleeps it, and the watcher
+sleeps it when it finds the game gone (a quit or a crash). Without this, a
+game that the user starts by hand reads the awake bridge at start and polls
+for the whole session. On 2026-10-19 that put about 1200 lines in error.log
+every 2 seconds. `launch` writes the bridge back before it starts the game.
+
 The bridge runs `run agent_cmd.txt` at its poll tier. Each run revalidates
 script in the game, and the game can stutter. So `release` (and `sleep`, the
 same command) removes the bridge files after it drops the pause wishes. The
@@ -214,7 +296,7 @@ runs an empty effect to prove the reload. `status` shows a sleeping bridge.
 `watch` does not wake a sleeping bridge.
 
 The game reloads a removed bridge only if it started with the bridge. This is
-the same rule as for a deploy that wipes the mod folder.
+the same rule as for a deploy script that wipes the mod folder.
 
 ## Notes
 
@@ -274,4 +356,22 @@ the same rule as for a deploy that wipes the mod folder.
   in `error.log` about a variable that this script only sets or only reads,
   with "Possible match" lines under it. So each effect carries a branch that
   never runs and that sets and reads every bridge variable.
-- `hover` takes window focus and moves the real cursor.
+- `hover`, `click` and `zoom` borrow the real cursor and the foreground window for
+  about half a second, then give both back. See [Mouse input](#mouse-input).
+
+## Mouse input
+
+EU5 reads the mouse through raw input (SDL with `RegisterRawInputDevices`). Mouse
+messages posted to its window do nothing, also when the game has focus (tested
+2026-10-19). So `hover`, `click` and `zoom` send real input:
+
+1. They save the cursor position and the foreground window.
+2. They bring the game to the front and move the cursor, twice, because the game
+   shows a tooltip only after the cursor moves onto a widget.
+3. They press the button, with Ctrl or Shift held when asked, wait, and take the
+   screenshot (`hover` always, `click --shot`) while the game is still in front.
+4. They put the cursor back and give the foreground back with
+   `SwitchToThisWindow`. `SetForegroundWindow` cannot give it back, also with
+   joined thread input.
+
+`--keep` skips step 4. A plain `screenshot` needs no input at all.
