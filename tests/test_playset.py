@@ -225,19 +225,22 @@ def no_game(user, monkeypatch):
     monkeypatch.setattr(cli, "subprocess", type("S", (), {"run": staticmethod(lambda argv, **kw: calls.append(("start", argv)))}))
     monkeypatch.setattr(cli, "to_win", lambda p: str(p))
     monkeypatch.setattr(cli, "require_running", lambda: 1)
+    # The game process appears only after the start, as start_game expects
+    monkeypatch.setattr(cli, "game_pid", lambda: 1 if any(c[0] == "start" for c in calls) else None)
     monkeypatch.setattr(cli, "wait_for", lambda tail, token, timeout: f"{token}1337.1.1")
     monkeypatch.setattr(cli, "run_console", lambda cmds, timeout, state: calls.append(("console", cmds)) or "d")
     monkeypatch.setattr(cli, "quiet_warnings", lambda state: calls.append(("quiet",)))
     monkeypatch.setattr(cli, "set_pause_wish", lambda want, timeout, state: calls.append(("wish", want)))
     monkeypatch.setattr(cli, "run_effect", lambda body, timeout, state: ("1337.1.1", [], []))
     monkeypatch.setattr(cli, "run_gui_calls", lambda calls_, timeout, state: calls.append(("gui", calls_)) or ("d", []))
-    monkeypatch.setattr(cli, "press_lobby_start", lambda state, lobby_calls=None: calls.append(("lobby", lobby_calls)))
+    monkeypatch.setattr(cli, "press_lobby_start", lambda state, observe=False: calls.append(("lobby", observe)))
     monkeypatch.setattr(cli.time, "sleep", lambda s: None)
     return calls
 
 
 def load_args(**kw):
-    base = {"save": "pdx_test_save", "playset": None, "approved": True, "observe": True, "speed": 5, "timeout": 5}
+    base = {"save": "pdx_test_save", "playset": None, "approved": True, "observe": True, "play": None,
+            "speed": 5, "timeout": 5}
     base.update(kw)
     return ns(**base)
 
@@ -262,7 +265,7 @@ def test_load_writes_continue_game_starts_with_continuelastsave_and_pauses(user,
     # The save opens in the lobby with no country: Observe and Start there, then hold the pause.
     # A console observe after that would turn observer mode off again.
     assert kinds.index("bridge") < kinds.index("start") < kinds.index("lobby") < kinds.index("wish")
-    assert ("lobby", cli.LOBBY_OBSERVE_CALLS) in no_game
+    assert ("lobby", True) in no_game
     assert not any(c[0] == "console" for c in no_game)
     assert ("wish", "agent_want_pause") in no_game
     assert no_game[-1] == ("gui", ["[OnSetGameSpeed('(int32)5')]"])
@@ -274,10 +277,47 @@ def test_load_no_observe_skips_the_console_command(user, no_game):
     make_save(user)
     cli.cmd_load(load_args(observe=False, save="pdx_test_save.eu5"), {})
     assert not any(c[0] == "console" for c in no_game)
-    assert ("lobby", cli.LOBBY_START_CALLS) in no_game
+    assert ("lobby", False) in no_game
 
 
-def test_load_with_playset_pushes_then_activates(user, no_game):
+def test_load_play_observes_then_takes_the_country(user, no_game, monkeypatch):
+    make_save(user)
+    effects = []
+
+    def effect(body, timeout, state):
+        effects.append(body)
+        return "1337.1.1", ["AGENT_PLAYING"] if "c:SWE" in body else [], []
+    monkeypatch.setattr(cli, "run_effect", effect)
+    cli.cmd_load(load_args(play="swe"), {})
+    kinds = [c[0] for c in no_game]
+    assert ("lobby", True) in no_game
+    assert ("console", ["tag SWE"]) in no_game
+    assert kinds.index("lobby") < kinds.index("console")
+    assert any(cli.AUTO_POPUPS_GLOBAL in b for b in effects)
+
+
+def test_load_play_refuses_no_observe_and_a_missed_tag(user, no_game):
+    make_save(user)
+    with pytest.raises(cli.GameError, match="drop --no-observe"):
+        cli.cmd_load(load_args(play="SWE", observe=False), {})
+    assert not any(c[0] == "start" for c in no_game)
+    # The fixture's effects print nothing, so the player check fails
+    with pytest.raises(cli.GameError, match="did not make SWE the player country"):
+        cli.cmd_load(load_args(play="SWE"), {})
+
+
+def test_start_game_waits_for_a_slow_process(user, no_game, monkeypatch):
+    # Steam can start eu5.exe late after a quit: the third check finds it
+    checks = iter([None, None, 7])
+    monkeypatch.setattr(cli, "game_pid", lambda: next(checks))
+    assert cli.start_game(["-x"], 5, {}) == "1337.1.1"
+    monkeypatch.setattr(cli, "game_pid", lambda: None)
+    monkeypatch.setattr(cli, "GAME_START_WAIT", 0)
+    with pytest.raises(cli.GameError, match="did not start"):
+        cli.start_game(["-x"], 5, {})
+
+
+def test_load_with_playset_pushes_then_activates(user, no_game, monkeypatch):
     make_save(user)
     data = read_playsets(user)
     old = cli.active_playset(data)["name"]
@@ -287,6 +327,7 @@ def test_load_with_playset_pushes_then_activates(user, no_game):
     cli.cmd_load(load_args(playset=name), state)
     assert cli.active_playset(read_playsets(user))["name"] == name
     assert state["playset_stack"][-1]["playset"] == old
+    monkeypatch.setattr(cli, "game_pid", lambda: None)   # the game quit
     cli.cmd_playset_pop(ns(), state)
     assert cli.active_playset(read_playsets(user))["name"] == old
     assert (user / "continue_game.json").read_bytes() == old_continue
@@ -308,7 +349,7 @@ def test_load_refusals_change_nothing(user, no_game, monkeypatch):
 
 def launch_args(**kw):
     base = {"approved": True, "no_lint": True, "reason": None, "observe_flag": True, "running": True,
-            "speed": 5, "timeout": 5, "playset": None}
+            "speed": 5, "timeout": 5, "playset": None, "play": None}
     base.update(kw)
     return ns(**base)
 

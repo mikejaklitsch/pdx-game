@@ -24,11 +24,11 @@ def test_missed_reload_is_rewritten_then_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "NUDGE_AFTER", 0.01)
     monkeypatch.setattr(cli, "write_bom", lambda path, text: writes.append(text))
 
-    def never(tail, token, timeout):
+    def never(tail, token, timeout, live=None):
         raise cli.Timeout("no marker")
     monkeypatch.setattr(cli, "wait_for", never)
     try:
-        cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n")
+        cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n", 60)
     except cli.GameError as e:
         assert "did not reload" in str(e)
     else:
@@ -41,9 +41,42 @@ def test_missed_reload_is_rewritten_then_reported(tmp_path, monkeypatch):
 def test_reload_seen_needs_no_rewrite(tmp_path, monkeypatch):
     writes = []
     monkeypatch.setattr(cli, "write_bom", lambda path, text: writes.append(text))
-    monkeypatch.setattr(cli, "wait_for", lambda tail, token, timeout: token)
-    cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n")
+    monkeypatch.setattr(cli, "wait_for", lambda tail, token, timeout, live=None: token)
+    cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n", 60)
     assert writes == []
+
+
+def test_a_busy_game_delays_the_reload_without_using_up_the_writes(tmp_path, monkeypatch, capsys):
+    # 2026-12-04: a game busy in a long tick missed 3 writes, and the console command failed
+    writes = []
+    monkeypatch.setattr(cli, "write_bom", lambda path, text: writes.append(text))
+    busy = [True] * 5
+
+    def late(tail, token, timeout, live=None):
+        if busy:
+            busy.pop()
+            live.saw_not_responding = True
+            raise cli.Timeout("no marker")
+        return token
+    monkeypatch.setattr(cli, "wait_for", late)
+    cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n", 60)
+    assert len(writes) == 5
+    assert "keeps waiting" in capsys.readouterr().out
+
+
+def test_a_busy_game_that_never_reloads_ends_at_the_command_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "write_bom", lambda path, text: None)
+
+    def busy(tail, token, timeout, live=None):
+        live.saw_not_responding = True
+        raise cli.Timeout("no marker")
+    monkeypatch.setattr(cli, "wait_for", busy)
+    try:
+        cli.wait_for_reload(None, "AGENT_CSTART 1 ", tmp_path, "armed\n", 0)
+    except cli.Timeout as e:
+        assert "busy" in str(e)
+    else:
+        raise AssertionError("expected Timeout")
 
 
 def test_lobby_widget_marks_the_reload_before_start():
@@ -63,6 +96,58 @@ def test_lobby_closed_ack_has_start_marker_and_guard():
     assert "agent_ack_retry" in text
     # The retry must never run the shared ack file: it would ack the next command early.
     assert "run agent_ack.txt" not in text
+
+
+def test_lobby_copy_reports_each_screen():
+    text = cli.lobby_start_text(cli.LOBBY_OBSERVE_CALLS, observe=True)
+    for key in cli.LOBBY_SCREENS:
+        assert f"run agent_lobby_screen_{key}.txt" in text
+    # The reporters sit in the Start button type, which hides while the game starts
+    assert text.index("agent_lobby_screen_select") < text.index(cli.LOBBY_ANCHOR)
+
+
+def test_observe_presses_the_toggle_only_while_observe_is_off():
+    # An observer save opens the lobby with Observe on; a plain ToggleObserve turned it off
+    text = cli.lobby_start_text(cli.LOBBY_OBSERVE_CALLS, observe=True)
+    assert "[GameLobby.ToggleObserve]" not in cli.LOBBY_OBSERVE_CALLS
+    observe = text.index('name = "agent_lobby_observe"')
+    assert text.index('visible = "[Not(LobbyView.IsObserver)]"', observe) < text.index("[GameLobby.ToggleObserve]", observe)
+    assert text.count("[GameLobby.ToggleObserve]") == vanilla_toggles() + 1
+    assert observe < text.index("[StartLobbyGame]", observe)
+    # Start in a launch or a --no-observe load never touches Observe
+    plain = cli.lobby_start_text()
+    assert "agent_lobby_observe" not in plain
+    assert plain.count("[GameLobby.ToggleObserve]") == vanilla_toggles()
+
+
+def vanilla_toggles() -> int:
+    return (cli.GAME_DIR / cli.LOBBY_GUI).read_text(encoding="utf-8-sig").count("[GameLobby.ToggleObserve]")
+
+
+def test_stuck_lobby_fails_at_once_and_names_the_screen():
+    check = cli.lobby_stuck_check("7")
+    check("AGENT_LOBBY_SCREEN 7 select xxx\n")
+    # Reports of an older lobby copy do not count
+    check("AGENT_LOBBY_SCREEN 6 select xxx\nAGENT_LOBBY_SCREEN 6 select xxx\nAGENT_LOBBY_SCREEN 7 select xxx\n")
+    try:
+        check("AGENT_LOBBY_SCREEN 7 select xxx\nAGENT_LOBBY_SCREEN 7 select xxx\n")
+    except cli.GameError as e:
+        assert "country select screen" in str(e)
+    else:
+        raise AssertionError("expected GameError")
+
+
+def test_wait_check_ends_the_wait_before_the_timeout(monkeypatch):
+    tail = type("T", (), {"poll": lambda self: "AGENT_LOBBY_SCREEN 7 observer\nAGENT_LOBBY_SCREEN 7 observer\n"})()
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    try:
+        cli.wait_for(tail, "AGENT_CACK 1 ", 3600, check=cli.lobby_stuck_check("7"))
+    except cli.Timeout:
+        raise AssertionError("the check did not end the wait")
+    except cli.GameError as e:
+        assert "Observe on" in str(e)
+    else:
+        raise AssertionError("expected GameError")
 
 
 def test_missed_lobby_reload_is_rewritten_then_reported(tmp_path, monkeypatch):

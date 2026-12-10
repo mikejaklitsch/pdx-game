@@ -1,5 +1,6 @@
 import argparse
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -157,6 +158,7 @@ def test_idle_watcher_sleeps_an_idle_bridge_like_release(sandbox, monkeypatch):
     cli.ensure_bridge(state)
     monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
     monkeypatch.setattr(cli, "game_pid", lambda: 1)
+    monkeypatch.setattr(cli, "probe", lambda: SimpleNamespace(state="responsive", responding=True))
     effects = []
     monkeypatch.setattr(cli, "run_effect", lambda body, timeout, st: effects.append(body) or ("1 May, 1340", [], []))
     state["idle_watcher"] = cli.os.getpid()
@@ -166,6 +168,21 @@ def test_idle_watcher_sleeps_an_idle_bridge_like_release(sandbox, monkeypatch):
     assert state["asleep"] and state["wish"]["want"] == "release"
     assert bridge_files(sandbox) == [cli.REGISTRY]
     assert "idle_watcher" not in state
+
+
+def test_idle_watcher_skips_the_release_effect_when_the_game_does_not_respond(sandbox, monkeypatch):
+    state = {}
+    cli.ensure_bridge(state)
+    monkeypatch.setattr(cli, "IDLE_SLEEP", 120)
+    monkeypatch.setattr(cli, "game_pid", lambda: 1)
+    monkeypatch.setattr(cli, "probe", lambda: cli.Probe(0, "not-responding", 1, False, 0, 0, 0.0, False, ""))
+    effects = []
+    monkeypatch.setattr(cli, "run_effect", lambda body, timeout, st: effects.append(body))
+    state["idle_watcher"] = cli.os.getpid()
+    state["last_use"] = 1000.0
+    assert cli.idle_sleep_step(state, 1200.0) is None
+    assert effects == []
+    assert state["asleep"] and bridge_files(sandbox) == [cli.REGISTRY]
 
 
 def test_idle_watcher_does_not_put_removed_bridge_files_back(sandbox, monkeypatch):

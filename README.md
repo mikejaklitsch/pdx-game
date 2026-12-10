@@ -71,12 +71,29 @@ terminal. It puts the bridge back every 2 seconds.
 
 ## Commands
 
+Every command that uses the game starts a background job and returns at once with the job id and the
+next step: `pdx-game wait ID --until-done`, run as a background command. Only one game job runs at a
+time. To run more than one command, use one `run` chain, not `&&` or a shell loop:
+
+```bash
+pdx-game run "run-to 1337-04-16; effect f.txt; run-to 1337-04-30; effect f.txt"
+```
+
+See [Chains](#chains) and [Background jobs](#background-jobs).
+
 | Command | What it does |
 |---|---|
-| `status` | Game process, bridge state, launch history |
-| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. It sets speed 5 (`--speed N` for another) before the first unpause, so the game never runs at the default speed 3. A one-day run-to timer then pauses it once the date moves; at speed 5 that is some days after 1 April 1337. `--running` leaves it unpaused |
+| `status` | Game liveness (see `probe`), the holder of the command lock, bridge state, launch history. It takes no lock |
+| `probe [--watch SECONDS --out FILE]` | One liveness reading: process state, "Not Responding" flag, CPU time, `debug.log` age, crash reporter, newest crash folder, last bridge ack. `--watch` writes one CSV row per interval. It takes no lock and does not use the bridge |
+| `run "STEP; STEP; ..." [--file FILE] [--out DIR]` | Run several commands in order as one job, under one hold of the command lock. See [Chains](#chains) |
+| `wait [ID]` | Print a job's output when it ends. It waits up to 60 s. Exit code: the job's own, or 3 with the words STILL RUNNING when the job has not ended. With no id it names and reads the newest job |
+| `wait ID --until-done` | Wait until the job ends, with no time limit, then print its output and exit with the job's own exit code. Run it as a background command. It needs the job id |
+| `job [ID]` | Print a job's output so far, without waiting. Exit code 3 while the job still runs |
+| `jobs [-n N]` | List the background jobs, newest last |
+| `ping [--interval SECONDS] [--failures N]` | Show or set the ping rule. See [Ping rule](#ping-rule). It takes no lock |
+| `launch --approved` | Start a new observer game through the lobby (`-play=FRA`, then `observe`) and pause it. It sets speed 5 (`--speed N` for another) before the first unpause, so the game never runs at the default speed 3. A one-day run-to timer then pauses it once the date moves; at speed 5 that is some days after 1 April 1337. `--running` leaves it unpaused. While the game runs, `launch` fails at once and starts no job |
 | `launch --approved --playset <name>` | The same launch, but it first pushes the current playset and `continue_game.json` (see `playset push`) and makes `<name>` active |
-| `load <save> --approved [--playset <name>] [--no-observe] [--speed N]` | Start the game on an existing save in `save games` (`-continuelastsave`), press Observe and Start in the lobby that the save opens (the lobby copy of `launch`; the save has no preselected country, so `--no-observe` needs one), which enters observer mode (unless `--no-observe`) and pause it. It writes `continue_game.json` to point at the save. `--playset` pushes the current playset first. Default `--timeout` is 1800 s, for large saves |
+| `load <save> --approved [--playset <name>] [--play TAG \| --no-observe] [--speed N]` | Start the game on an existing save in `save games` and pause it. It writes `continue_game.json` to point at the save and starts with `-continuelastsave`. In the lobby that the save opens, it turns Observe on and presses Start (the lobby copy of `launch`), so the game starts in observer mode. An observer save opens the lobby with Observe already on, so the copy presses Observe only while it is off. When the lobby stays open after Start, `load` fails within seconds and names the screen it is on (see Notes). `--play TAG` then runs the console command `tag TAG` and checks that TAG is the player country. `--no-observe` presses Start only, which plays the country that the save preselects; an observer save has none, so use `--play` there. `--playset` pushes the current playset first. Default `--timeout` is 1800 s, for large saves. This is the command for runs that start 30 to 100 years into a game; `launch` has no save option. While the game runs, `load` fails at once and starts no job; to switch saves, quit in the same chain: `pdx-game run "quit --approved; load SAVE --approved"` |
 | `playset list` | Print each playset with its enabled mods (metadata names) and DLC ids; `*` marks the active one |
 | `playset activate <name>` | Make one playset the only active one |
 | `playset push` / `playset pop` | Save the active playset name and `continue_game.json` on a stack in the pdx-game state, or restore the newest entry byte for byte |
@@ -95,7 +112,7 @@ terminal. It puts the bridge back every 2 seconds.
 | `saves [list] [--status S]` | Print the saves that pdx-game wrote: status, size, game date, purpose, and the totals. A file that no longer exists shows as `gone` |
 | `saves keep\|delete\|review NAME... [--reason R]` | Change the status of saves in the manifest. Names outside the manifest are refused |
 | `saves prune [--approved]` | Without `--approved`, list the saves marked delete and their total. With it, send them to the Windows Recycle Bin and drop their rows. It never touches a save outside the manifest. `launch` and `load` warn when the save folder passes 20 GB |
-| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause there and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so the timer always starts before the first day passes. run-to never slows down to hit an exact day. Speed 5 has no tick cap, so there the GUI sees the expired timer late and the pause lands some days after the target; the stop line prints the real date. For an exact day, pass `--speed 4` (capped at 5 days a second) for that run. Each checkpoint sets the speed again. After the pause, a bridge widget runs `run/agent_stop.txt` once, and its log line ends the wait at once. While the game runs, run-to reads the date only every `--poll` seconds (default 30), to see that no other command took control; two reads at or after the target also end the wait if the marker is missed. The command reads the date from script (`current_year`/`current_month`/`current_day`) to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish |
+| `run-to DATE[:SAVE] ...` | Run to each checkpoint date, pause there and save when a name is given. A checkpoint is a date (`1342-01-01`) or a span (`+30d`, `+6m`, `+2y`) that counts from the checkpoint before it, the first from today: `run-to +1y:y1 +1y:y2` stops one and two years ahead. It sets speed 5 (the fastest) first; `--speed N` sets another speed. A game-side timer variable that expires on the target day makes the bridge press pause. One effect sets the timer, its arm flag and the unpause wish before the game moves, so the timer always starts before the first day passes. run-to never slows down to hit an exact day. Speed 5 has no tick cap, so there the GUI sees the expired timer late and the pause lands some days after the target; the stop line prints the real date. For an exact day, pass `--speed 4` (capped at 5 days a second) for that run. Each checkpoint sets the speed again. After the pause, a bridge widget runs `run/agent_stop.txt` once, and its log line ends the wait at once. While the game runs, run-to reads the date only every `--poll` seconds (default 30), to see that no other command took control; two reads at or after the target also end the wait if the marker is missed. The command reads the date from script (`current_year`/`current_month`/`current_day`) to confirm the stop. `pause`, `unpause` and `release` clear a pending run-to pause. Needs one game restart after updating pdx-game, because the game reads the bridge widget list only at start. run-to takes the lock only for each step, so other commands run while it waits. It stops with an error when another command changes the pause wish. Only one run-to runs at a time; a second one fails at once. It checks every checkpoint before it reads the game. To run effects between dates, use a `run` chain |
 | `stall-watch` | Report once when the game date stops while unpause is wanted. See [Stall watch](#stall-watch) |
 | `popups on\|off\|status` | Answer event windows and message popups in a played game. See [Popups](#popups) |
 | `profile start` / `profile stop` | Start the script profiler, or stop it and dump `logs/profiling_roots.csv` |
@@ -107,6 +124,7 @@ terminal. It puts the bridge back every 2 seconds.
 | `click X Y [--right] [--ctrl] [--shift] [--wait S] [--shot] [--keep]` | Click at window pixels, with Ctrl or Shift held when asked. `--shot` captures the window after the wait. See [Mouse input](#mouse-input) |
 | `action KEY` | Run a generic action as the player, as a click on a plain action button: `PerformGenericAction`. It passes no recipient or target, so an action with a picker opens its window |
 | `inject` / `remove` / `watch` | Manage the bridge files |
+| `headless start\|list\|show\|stop\|clean` | Run eu5.exe with no graphics in its own user folder for a set number of months. See [Headless runs](#headless-runs) |
 
 Examples:
 
@@ -125,6 +143,41 @@ pdx-game gui "[SetMapMode('development')]"
 your game without asking. The `playset` commands that change files refuse while
 the game runs, because the game reads `playsets.json` at start and can write it back. `launch` also refuses a second launch within 10
 minutes unless you pass `--reason "..."`.
+
+## Headless runs
+
+`pdx-game headless start` runs eu5.exe with `-nographics` as an observer game for a set number of months.
+The game then exits by itself. It needs no lobby and no bridge, so `effect`, `console`, `run-to` and the
+GUI commands do not apply to it.
+
+```bash
+pdx-game headless start --months 120 --seed 101 --save-at 1340 --save-at 1347-04-01
+pdx-game wait ID --until-done          # as a background command
+pdx-game headless list                 # state, months, seed, saves, last NEW YEAR line, folder
+pdx-game headless show NAME            # saves and logs folder, mod mount and error checks
+pdx-game headless stop NAME            # kill the run's eu5.exe
+pdx-game headless clean --ended        # list ended runs; --approved sends them to the Recycle Bin
+```
+
+- Each run gets its own user folder under `<Documents>/eu5_headless/<name>` (`--root` or
+  `PDX_HEADLESS_ROOT`). pdx-game writes `pdx_settings.json`, `playsets.json` and
+  `player/game_rules/presets.txt` there, and passes
+  `-userdir`. The real user folder is never touched.
+- pdx-game starts eu5.exe directly, not through Steam. Without Steam the game turns off the DLC in its
+  `playsets.json` at start, so a headless run plays with no DLC (seen on 1.4.10). The own user folder
+  keeps this away from the real playsets.
+- `--mod PATH` picks the mod folders, in load order (default `PDX_HEADLESS_MOD`, else
+  `mod/MEIOU and Taxes`). `--dlc ID` replaces the DLC list. `--extra=-profile_ticktasks` passes one more
+  eu5.exe argument.
+- Game rules: a run has no lobby, so the game takes its rules from the `LastAppliedRules` preset in
+  `player/game_rules/presets.txt` of the run's user folder. pdx-game writes that preset with
+  `country_change=country_change_allowed`, so a save from a run can be played as any country.
+  `--rule RULE=SETTING` adds or changes one rule, for example `--rule ai_aggression=ai_high_aggression`.
+  It is repeatable. A rule that is not named keeps the game's default. The run record keeps the rules.
+- The job prints each `NEW YEAR:` line of the run's `game.log`, and a report when eu5.exe exits.
+- `start` runs as a job, but it does not block game jobs, and game jobs do not block it. Several runs can
+  go at once. The commands for the user's game skip the pids of headless runs.
+- `list`, `show`, `stop` and `clean` run in the caller's process.
 
 ## Save data
 
@@ -170,7 +223,7 @@ in `~/.cache/pdx-game/vanilla`. The Python API is `pdx_game.battle.sim` (`Battle
 
 ## Popups
 
-A played game (`launch --play`, or `load --no-observe`) opens event windows and message popups. Each one
+A played game (`launch --play`, `load --play`, or `load --no-observe`) opens event windows and message popups. Each one
 stops the clock until someone answers it. The bridge mod holds copies of the vanilla `eventwindow.gui` and
 `messages.gui`. Each copy has a hidden widget at the root of every window, and the widget answers its window
 while the global variable `agent_auto_popups` is set:
@@ -179,13 +232,125 @@ while the global variable `agent_auto_popups` is set:
 - a message takes OK;
 - a peace offer or a loan request is declined, so a test does not accept a peace by accident.
 
-`launch --play` and `load --no-observe` switch it on. `--keep-popups` leaves the windows to the player.
+`launch --play`, `load --play` and `load --no-observe` switch it on. `--keep-popups` leaves the windows to the player.
 `pdx-game popups off` and `popups on` switch it in a running game with no reload, and `popups status`
 reports the switch and the hooked files. The switch is a global variable, so it is also stored in saves.
 
 The copies follow the bridge: `remove` and the idle sleep delete them, and the next command writes them back.
 If the bridge mod has its own `eventwindow.gui` or `messages.gui`, pdx-game leaves that file alone and warns
 that those windows are not answered.
+
+## Chains
+
+`pdx-game run` runs several commands in order as one job. It is the one way to run more than one
+command. Each step starts when the step before it is done. The chain holds the command lock from the
+first step to the last, so no other command can come between two steps. The first failed step stops
+the chain; the error names the step and its reason, and the later steps do not run.
+
+```bash
+pdx-game run "run-to 1337-04-16; effect f.txt; run-to 1337-04-30; effect f.txt"
+pdx-game run "effect f.txt; every +14d until 1337-06-01 { effect f.txt }"
+pdx-game run --file steps.txt        # one step per line; a line that starts with # is a comment
+```
+
+- Steps split at `;` and at line ends. A step is a pdx-game command line, such as `effect f.txt`,
+  `run-to +14d:half`, `save x` or `console "observe"`. Quote effect text in a step with single quotes.
+- `every SPAN until DATE { STEPS }` runs to each date SPAN apart (`+14d`, `+1m`, `+1y`), counted from the
+  date at the start of the block, and runs STEPS at each date, up to DATE. At speed 5 a run-to pauses
+  some days late. When the game already passed the next date, `every` skips that date and prints an
+  `every: skipped` line, so no date is sampled twice. Run-to flags go after DATE and apply to each
+  run-to of the block. For one sample on each day, use speed 4:
+  `every +1d until 1345-10-01 --speed 4 { effect f.txt }`.
+- `launch` and `load` need a stopped game. Alone, they check that before the job starts and fail at
+  once. In a chain, each one checks when its step runs, so a `quit` step before it works:
+  `pdx-game run "quit --approved; load run4_1487 --approved"`.
+- The chain checks every step before the first one runs: a typo, a missing effect file or a bad flag
+  fails at once.
+- Each step's output is printed after a `== step N: ...` line and saved to its own file, named by step
+  number, command and the last game date that the step printed (`03-effect-1337-04-17.txt`; for run-to,
+  the date where it paused). The files go to `--out DIR`, or to a folder
+  under the jobs folder; the last line names it.
+- `wait`, `job`, `jobs`, `status`, `probe`, `ping`, `watch`, `stall-watch` and `run` cannot be steps.
+
+## Background jobs
+
+A command that takes the command lock, or waits for the bridge or the game, can run for minutes or hang
+when the game hangs. So pdx-game starts each such command as a detached job and returns at once. There
+is no foreground mode. The start message gives the job id and the one next step:
+
+```
+$ pdx-game run-to +6m:half_year
+job 20261127-130500-run-to started: run-to +6m:half_year
+Next: run `pdx-game wait 20261127-130500-run-to --until-done` as a background command. It ends when the job ends and exits with the job's own exit code. Do not repeat `wait` in a shell loop.
+Start no other game command until then. To run several commands in order, use one chain: pdx-game run "..."
+$ pdx-game wait 20261127-130500-run-to --until-done     # as a background command
+...the lines that run-to prints...
+job 20261127-130500-run-to: done, exit 0
+```
+
+- `wait ID --until-done` waits until the job ends and exits with the job's own exit code. There is no
+  time limit, so run it as a background command: the caller keeps working, and the wait ends when the
+  job ends. This is the one way to wait for a job. Never put `wait` in a shell loop: a loop that ran
+  `wait` again on any non-zero exit code spun forever on a job that had already failed.
+- A plain `wait` waits up to 60 s. While the job runs on, it prints the output so far, the words
+  STILL RUNNING and exit code 3. Exit code 0 always means the job ended with exit code 0.
+- `job ID` prints the output so far at once. `wait` and `job` with no id name and read the newest job.
+- The output file ends with the command's own output and the line `[pdx-game job ID] exit N`.
+- `effect -` reads stdin before the job starts and gives the job a copy in the jobs folder.
+
+Only these commands run in the caller's process. They take no lock and do not wait on the bridge or
+the game: `status`, `probe`, `ping`, `wait`, `job`, `jobs`, `saves`, `savedata`, `battle-sim`, `headless list`,
+`show`, `stop` and `clean`, and the internal `idle-sleep`.
+
+### Concurrent commands
+
+- Only one game job runs at a time. A command started while one runs starts nothing: it fails at once
+  and names the running job, with the next step `pdx-game wait ID --until-done`. To run commands in
+  order, put them in one `run` chain.
+- `launch` and `load` fail at once, before a job starts, when the game already runs. The message names
+  the game's pid and the chain that quits first: `pdx-game run "quit --approved; load SAVE --approved"`.
+- `watch` and `stall-watch` are monitors. They run beside a game job and do not block one.
+- A job that finds `run`, `launch`, `load` or `quit` of another caller in the command lock fails at
+  once and names it. One that finds a short command there says "waiting for the lock" and waits up to
+  60 s.
+- Only one `run-to` runs at a time. Two run-tos share the game's one pause timer, so a second one made
+  the first one stop late.
+
+### Ping rule
+
+A short freeze, such as a heavy month tick, makes Windows report "Not Responding" for some seconds.
+So pdx-game calls the game not responding only after several probes in a row fail:
+
+- The defaults are 3 failed probes, 5 s apart. A responding probe sets the count back to 0.
+- A long tick also reports "Not Responding". A probe counts as failed only when the game also
+  gained no CPU time and `debug.log` did not change size since the probe before it. Progress on either
+  sets the count back to 0, so the game counts as not responding only after no progress for the whole window.
+- `pdx-game ping --interval 5 --failures 3` saves the rule in `ping.json` in the state folder.
+  `pdx-game ping` and `status` show it.
+- `--ping-interval SECONDS` and `--ping-failures N` override the rule for one command or job.
+  `--ping-failures` sets how soon a command reports the game as not responding. It does not stop the command.
+
+A game that fails the rule does not stop a command. The command keeps waiting, and the caller decides
+what to do. Only the command's own timeout ends the wait. The command reports each change:
+
+- `game NOT RESPONDING at HH:MM:SS` when the game fails the rule.
+- `game recovered at HH:MM:SS` at the first probe after that which responds or shows progress.
+
+Each line gives the pid, the CPU time and the size of `debug.log`; the recovery line also gives
+the gain in both since the report. The line goes to the job output, and `status` shows the last
+change for the running game.
+
+pdx-game applies the rule in three places:
+
+- Before a command writes to the bridge. The command waits while a busy game shows progress.
+  When the game fails the rule, the command reports it and sends the command anyway.
+- During a wait for an ack, in every command and in each step of `run-to`. The wait takes one
+  probe per interval and reports a game that fails the rule.
+- In the idle watcher. It skips the release effect for a game that fails the rule.
+
+A crash stops work at once,
+without the count: the process is gone, CrashReporter.exe is open, or a new crash folder appears.
+`status` and `probe` take one reading and do not wait.
 
 ## Stall watch
 
@@ -312,6 +477,11 @@ the same rule as for a deploy script that wipes the mod folder.
 
 - Commands take a file lock, so two callers cannot interleave. `run-to` and
   `stall-watch` take it only for each step, so other commands run between steps.
+  A `run` chain holds it for all its steps.
+- Each bridge effect and one-shot ack sets a run-once guard variable, so a command that the bridge runs
+  again before pdx-game rewrites the file does nothing. The guard has no expiry, and the next command
+  removes it. A 30-day guard expired within 3 s at speed 5: the bridge then ran a run-to's arm effect a
+  second time, which restarted the pause timer, and `run-to 1337-05-02` paused at 1337-06-02.
 - `launch` edits a temporary copy of the vanilla `multiplayer_lobby.gui` to
   press Start. If a patch changes that file, `launch` stops with an error.
   Start the game by hand in that case. The copy's widget first runs
@@ -321,13 +491,24 @@ the same rule as for a deploy script that wipes the mod folder.
   it is rewritten like any other one-shot. A launch that cannot confirm the
   closed lobby exits non-zero and never sends `observe`: check the exit code
   in scripts, or the game keeps running as the lobby country.
+- The lobby copy also reports its screen every 2 seconds while the lobby is open: Observe on, a country
+  selected, or the country select screen (no country and Observe off). The reports stop when the game
+  starts, because the Start button area hides then. Two reports of the same screen during the wait for the
+  lobby-closed ack end that wait at once with an error that names the screen. The game then still runs
+  in the lobby. Before this check, a stuck lobby showed only "no ack within 120 s".
+- eu5.exe 1.4.9 also reads `-loadsave=<name>` (a bare save name; it strips a trailing `.eu5`). It fills the
+  same save name as `-continuelastsave` and then takes the same load path. `-loadsavehandsoff=<name>` loads in
+  handsoff mode, which blocks pause. `load` keeps `-continuelastsave`, the route that live runs tested.
 - `pdx-game remove` deletes every bridge file from the mod folder.
 - `console`, `speed`, `gui` and the other one-shot commands hot-reload
   `gui/agent_bridge_cmd.gui`. The game can miss a reload. Each armed text
   carries its command id, so two writes of the same command never look
   unchanged to the game. Each one-shot first logs a start marker. With no
   marker after 8 seconds, pdx-game writes the file again, up to three times,
-  and then stops with an error instead of waiting for the full timeout. The
+  and then stops with an error instead of waiting for the full timeout. A busy
+  game reloads only when its main thread is free, so an 8-second wait in which a
+  probe saw "Not Responding" does not count toward the three. pdx-game prints that
+  it keeps waiting, and a busy game gets up to the command's timeout. The
   ack sets a global variable that the armed widget checks, so a rewrite never
   runs a command twice. `pdx-game inject` also resets a one-shot file that a
   missed reload left armed.

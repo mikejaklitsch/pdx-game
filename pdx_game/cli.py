@@ -16,16 +16,20 @@ Results come back through debug.log. The game writes debug.log in batches, so
 every ack line carries padding to force a flush.
 """
 import argparse
+import csv
 import fcntl
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pdx_game import battlecmd, markup, savecmd
@@ -101,6 +105,8 @@ LAUNCH_ARGS = ["-debug_mode", "-nosounds"]
 # With it the game stops at the in-game lobby, where the bridge runs.
 LOBBY_ARGS = ["-play=FRA"]
 LAUNCH_COOLDOWN = 600
+# Seconds that start_game waits for the eu5.exe process to appear
+GAME_START_WAIT = 180
 PADDING = "x" * 4096
 
 RUN_DIR = USER_DIR / "run"
@@ -287,17 +293,25 @@ widget = {{
 LOBBY_START_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.Vars.Clear('tab')]",
                      "[LobbyView.ControlSelected]", "[GameLobby.Ready]"]
 # A save from -continuelastsave opens the lobby with no country selected, so ControlSelected and Ready
-# start nothing. The Observe button (ToggleObserve) selects observer mode; then the calls of the Start
-# button itself, which end with StartLobbyGame (2026-10-07: without it the observer lobby stayed open).
+# start nothing. Observer mode comes first (see LOBBY_OBSERVE_WIDGET); then the calls of the Start button
+# itself, which end with StartLobbyGame (2026-10-07: without it the observer lobby stayed open).
 # The game starts in observer mode, and a console `observe` afterwards would turn it off again.
-LOBBY_OBSERVE_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.ToggleObserve]",
-                       "[GameLobby.Vars.Clear('tab')]", "[LobbyView.ControlSelected]", "[GameLobby.Ready]",
-                       "[StartLobbyGame]"]
+LOBBY_OBSERVE_CALLS = ["[HideGameRules]", "[HideModsView]", "[GameLobby.Vars.Clear('tab')]",
+                       "[LobbyView.ControlSelected]", "[GameLobby.Ready]", "[StartLobbyGame]"]
+# The Observe button toggles. An observer save opens its lobby with Observe on, so a plain ToggleObserve
+# turned it off, and Start then left run4_1637 on the country select screen (2026-12-02). This widget
+# shows only while Observe is off, so it presses the button only then. It shows at once with the lobby
+# copy, and the Start calls follow 0.2 s apart, so Observe is on before StartLobbyGame.
+LOBBY_OBSERVE_WIDGET = (
+    '\t\twidget = {\n\t\t\tname = "agent_lobby_observe"\n\t\t\tsize = { 0 0 }\n'
+    '\t\t\tvisible_at_creation = no\n\t\t\tvisible = "[Not(LobbyView.IsObserver)]"\n'
+    '\t\t\tstate = { name = _show on_start = "[GameLobby.ToggleObserve]" }\n\t\t}\n\n')
 
 
-def lobby_start_text(calls: list[str] = LOBBY_START_CALLS) -> str:
+def lobby_start_text(calls: list[str] = LOBBY_START_CALLS, observe: bool = False) -> str:
     """A copy of the vanilla lobby file with a widget that presses Start. Its
-    first call runs agent_lobby.txt, whose log line proves the reload."""
+    first call runs agent_lobby.txt, whose log line proves the reload. With
+    observe, the copy also turns Observe on when it is off."""
     vanilla = (GAME_DIR / LOBBY_GUI).read_text(encoding="utf-8-sig")
     if vanilla.count(LOBBY_ANCHOR) != 1:
         raise GameError(f"the Start button anchor is not unique in vanilla {LOBBY_GUI}; "
@@ -312,7 +326,52 @@ def lobby_start_text(calls: list[str] = LOBBY_START_CALLS) -> str:
     widget = ('\t\twidget = {\n\t\t\tname = "agent_lobby_start"\n\t\t\tsize = { 0 0 }\n'
               f'\t\t\tvisible_at_creation = no\n\t\t\tvisible = "{ALWAYS_VISIBLE}"\n'
               + "".join(states) + "\t\t}\n\n")
-    return vanilla.replace(LOBBY_ANCHOR, widget + LOBBY_ANCHOR)
+    observe_widget = LOBBY_OBSERVE_WIDGET if observe else ""
+    return vanilla.replace(LOBBY_ANCHOR, observe_widget + widget + lobby_screen_widgets() + LOBBY_ANCHOR)
+
+
+# The screens of an open lobby. Each one gets a widget in the lobby copy that runs its report file every
+# LOBBY_REPORT_EVERY seconds while the lobby shows that screen. The parent widget hides while the game
+# starts, so the reports stop when Start works; reports that go on name the screen the lobby is stuck on.
+LOBBY_SCREENS = {
+    "observer": ("[LobbyView.IsObserver]",
+                 "the lobby with Observe on, where Start did not start the game"),
+    "country": ("[And(Not(LobbyView.IsObserver), LobbyView.HasSelectedPlayable)]",
+                "the lobby with a country selected and Observe off, where Start did not start the game"),
+    "select": ("[And(Not(LobbyView.IsObserver), Not(LobbyView.HasSelectedPlayable))]",
+               "the country select screen: no country is selected and Observe is off"),
+}
+LOBBY_REPORT_EVERY = 2
+
+
+def lobby_screen_file(key: str) -> Path:
+    return RUN_DIR / f"agent_lobby_screen_{key}.txt"
+
+
+def lobby_screen_widgets() -> str:
+    out = []
+    for key, (visible, _) in LOBBY_SCREENS.items():
+        out.append(
+            f'\t\twidget = {{\n\t\t\tname = "agent_lobby_screen_{key}"\n\t\t\tsize = {{ 0 0 }}\n'
+            f'\t\t\tvisible_at_creation = no\n\t\t\tvisible = "{visible}"\n'
+            "\t\t\tstate = { name = _show on_start = \"[PdxGuiWidget.TriggerAnimation('agent_report')]\" }\n"
+            f"\t\t\tstate = {{\n\t\t\t\tname = agent_report\n\t\t\t\tduration = {LOBBY_REPORT_EVERY}\n"
+            f"\t\t\t\ton_finish = \"[ExecuteConsoleCommandsForced('run {lobby_screen_file(key).name}')]\"\n"
+            "\t\t\t\tnext = agent_report\n\t\t\t}\n\t\t}\n\n")
+    return "".join(out)
+
+
+def lobby_stuck_check(lid: str):
+    """A check for the lobby-closed ack wait. Two reports of the same screen in a row mean that the lobby
+    stays open after Start, so the wait ends at once and names that screen."""
+    pattern = re.compile(rf"AGENT_LOBBY_SCREEN {lid} (\w+)")
+
+    def check(text: str) -> None:
+        keys = pattern.findall(text)
+        if len(keys) >= 2 and keys[-1] == keys[-2]:
+            raise GameError(f"the lobby did not start the game. It stays on {LOBBY_SCREENS[keys[-1]][1]}. "
+                            "The game still runs in the lobby; quit it with `pdx-game quit --approved`")
+    return check
 
 
 def lobby_closed_ack_text(cid: str) -> str:
@@ -500,28 +559,103 @@ class LockBusy(GameError):
 
 class CommandLock:
     """Serializes pdx-game commands, so two agents cannot interleave writes.
-    wait is the number of seconds to wait for a busy lock."""
+    wait is the number of seconds to wait for a busy lock. The lock is reentrant within one process:
+    a chain (`run`) holds it for all its steps, and each step takes it again without a wait."""
+
+    depth = 0   # how many CommandLock blocks of this process are open
 
     def __init__(self, wait: float = 60):
         self.wait = wait
+        self.fh = None
 
     def __enter__(self):
+        if CommandLock.depth:
+            CommandLock.depth += 1
+            return self
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self.fh = open(STATE_DIR / "lock", "w")
+        # "a+" and not "w": a waiter must not empty the holder's line
+        self.fh = open(STATE_DIR / "lock", "a+")
         deadline = time.time() + self.wait
         while True:
             try:
                 fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # The holder line lets `status` and a waiting command name the command that holds the lock
+                command = " ".join(sys.argv[1:]).replace("\n", " ")[:120]
+                self.fh.seek(0)
+                self.fh.truncate()
+                job = os.environ.get(JOB_ENV)
+                self.fh.write((f"job {job}, " if job else "") + f"pid {os.getpid()}, command '{command}', "
+                              f"started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                self.fh.flush()
+                CommandLock.depth = 1
                 return self
             except BlockingIOError:
                 if time.time() >= deadline:
                     self.fh.close()
-                    raise LockBusy(f"another pdx-game command holds the lock for over {self.wait:.0f} s")
+                    raise LockBusy(busy_text(f"for over {self.wait:.0f} s"))
                 time.sleep(min(0.5, max(0.05, deadline - time.time())))
 
     def __exit__(self, *exc):
+        CommandLock.depth -= 1
+        if self.fh is None:
+            return
+        self.fh.seek(0)
+        self.fh.truncate()
         fcntl.flock(self.fh, fcntl.LOCK_UN)
         self.fh.close()
+
+
+# Commands that hold the lock from start to end and can take minutes. A command that finds one of them
+# in the lock fails at once instead of waiting.
+LONG_HOLDERS = {"run", "launch", "load", "quit"}
+
+
+def holder_job(holder: str | None) -> tuple[str | None, str | None]:
+    """(job id, subcommand) of a lock holder line; None for each part that the line lacks."""
+    if not holder:
+        return None, None
+    job = re.match(r"job (\S+),", holder)
+    cmd = re.search(r"command '(\S+)", holder)
+    return (job[1] if job else None), (cmd[1] if cmd else None)
+
+
+def busy_text(how_long: str = "") -> str:
+    """The message for a busy lock: who holds it and the one next step."""
+    holder = lock_holder()
+    job, _ = holder_job(holder)
+    text = f"another pdx-game command holds the lock {how_long}".rstrip() + f": {holder or 'holder unknown'}."
+    if job:
+        text += f"\nNext: {wait_hint(job)}. When that wait ends, run this command again."
+    return text + ("\nTo run several commands in order, put them in one chain instead of separate calls: "
+                   "pdx-game run \"run-to 1337-04-16; effect f.txt\"")
+
+
+def lock_busy_at_once() -> None:
+    """At a command's start: raise LockBusy when a long command holds the lock, and say so when a short one
+    does (this command then waits for it)."""
+    holder = lock_holder()
+    if not holder:
+        return
+    _, cmd = holder_job(holder)
+    if cmd in LONG_HOLDERS:
+        raise LockBusy(busy_text())
+    print(f"waiting for the lock (held by {holder})", file=sys.stderr, flush=True)
+
+
+def lock_holder() -> str | None:
+    """The holder line of the command lock, or None when the lock is free. Does not wait."""
+    try:
+        fh = open(STATE_DIR / "lock", "a+")
+    except FileNotFoundError:
+        return None
+    with fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.seek(0)
+            return fh.read().strip() or "holder unknown"
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return None
 
 
 def locked_step(fn):
@@ -583,10 +717,12 @@ def idle_sleep_step(state: dict, now: float) -> float | None:
         # session (2026-10-19: about 1200 error.log lines every 2 seconds).
         sleep_bridge(state)
         return None
-    try:
-        run_effect(RELEASE_EFFECT, 30, state)
-    except GameError:
-        pass  # the game did not answer; sleeping the bridge still stops the poll
+    # A not-responding game cannot answer, and the wait would hold the lock for about 30 s
+    if game_responds():
+        try:
+            run_effect(RELEASE_EFFECT, 30, state)
+        except GameError:
+            pass  # the game did not answer; sleeping the bridge still stops the poll
     record_wish(state, "release")
     sleep_bridge(state)
     return None
@@ -608,11 +744,14 @@ def cmd_idle_sleep(args, state):
 
 # ---------------------------------------------------------------- game process
 def game_pid() -> int | None:
-    out = subprocess.run(
-        ["tasklist.exe", "/FI", "IMAGENAME eq eu5.exe", "/FO", "CSV", "/NH"],
-        capture_output=True, text=True, cwd="/mnt/c").stdout
-    m = re.search(r'"eu5\.exe","(\d+)"', out)
-    return int(m.group(1)) if m else None
+    rows = game_rows()
+    return int(rows[0][1]) if rows else None
+
+
+def game_rows(verbose: bool = False) -> list[list[str]]:
+    """The tasklist rows of eu5.exe without the headless games, so only the user's game remains."""
+    skip = headless_pids()
+    return [r for r in tasklist_rows("eu5.exe", verbose) if int(r[1]) not in skip]
 
 
 def require_running() -> int:
@@ -620,6 +759,258 @@ def require_running() -> int:
     if not pid:
         raise GameError("the game is not running (pdx-game launch starts it)")
     return pid
+
+
+def require_responsive() -> int:
+    """require_running for a command that writes to the bridge. It waits while a busy game shows progress.
+    A game that fails the ping rule still gets the command: the ping reports the state to watchers,
+    and the command's own timeout ends the wait and clears the command."""
+    pid = require_running()
+    ping_until_answer()
+    return pid
+
+
+def game_responds() -> bool:
+    """False only when the game fails the ping rule."""
+    try:
+        return not ping_until_answer()
+    except GameError:
+        return False
+
+
+# ---------------------------------------------------------------- liveness probe
+# A probe reads the game process from Windows, without the bridge and without the lock.
+# Windows marks a process "Not Responding" when its main thread does not read window
+# messages for 5 s. A long script does that too, so "not responding" alone is not a hang.
+CRASH_DIR = USER_DIR / "crashes"
+CRASH_REPORTER = "CrashReporter.exe"
+
+
+@dataclass
+class Probe:
+    time: float
+    state: str                  # responsive, not-responding, crashed or not-running
+    pid: int | None
+    responding: bool | None
+    cpu_seconds: int | None     # CPU time of eu5.exe; tasklist gives whole seconds
+    log_size: int
+    log_age: float | None       # seconds since debug.log last changed
+    crash_reporter: bool
+    crash_folder: str           # name of the newest crash folder
+
+
+def tasklist_rows(image: str, verbose: bool = False) -> list[list[str]]:
+    # Always filter by image: an unfiltered /V took 29 s on 2026-11-27 while the game hung.
+    cmd = ["tasklist.exe"] + (["/V"] if verbose else []) + ["/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"]
+    out = subprocess.run(cmd, capture_output=True, text=True, cwd="/mnt/c").stdout
+    return [r for r in csv.reader(out.splitlines()) if len(r) > 1 and r[0].lower() == image.lower()]
+
+
+def newest_crash_folder() -> str:
+    try:
+        return max((p.name for p in CRASH_DIR.iterdir() if p.is_dir()), default="")
+    except FileNotFoundError:
+        return ""
+
+
+def probe() -> Probe:
+    """One reading of the game process, debug.log and the crash reporter. Costs about 0.3 s."""
+    now = time.time()
+    pid = responding = cpu = None
+    rows = game_rows(verbose=True)
+    if rows:
+        # Columns: image, pid, session, session number, memory, status, user, CPU time, window title
+        row = rows[0]
+        pid = int(row[1])
+        responding = row[5] != "Not Responding"
+        h, m, s = (int(x) for x in row[7].split(":"))
+        cpu = h * 3600 + m * 60 + s
+    reporter = bool(tasklist_rows(CRASH_REPORTER))
+    try:
+        st = DEBUG_LOG.stat()
+        # The game can write the log during the 0.3 s of tasklist calls after `now`,
+        # so read the clock again. Small clock skew between WSL and Windows remains; clamp it at 0.
+        size, age = st.st_size, max(0.0, time.time() - st.st_mtime)
+    except FileNotFoundError:
+        size, age = 0, None
+    if reporter:
+        state = "crashed"
+    elif pid is None:
+        state = "not-running"
+    else:
+        state = "responsive" if responding else "not-responding"
+    return Probe(now, state, pid, responding, cpu, size, age, reporter, newest_crash_folder())
+
+
+# The ping rule: the game counts as not responding only after `failures` probes in a row report
+# "Not Responding", `interval` seconds apart, with no progress. A responding probe sets the count back to 0.
+# A long tick also reports "Not Responding", but the game still uses CPU and writes debug.log.
+# So a probe that shows progress since the previous probe also sets the count back to 0.
+# A game that fails the rule does not stop a command. The ping reports the change to watchers,
+# and the caller decides what to do.
+PING_DEFAULTS = {"interval": 5.0, "failures": 3}
+PING_OVERRIDE: dict = {}   # --ping-interval and --ping-failures of this command
+
+
+def ping_file() -> Path:
+    return STATE_DIR / "ping.json"
+
+
+def ping_settings() -> dict:
+    try:
+        saved = json.loads(ping_file().read_text())
+    except (FileNotFoundError, ValueError):
+        saved = {}
+    return {**PING_DEFAULTS, **saved, **PING_OVERRIDE}
+
+
+def liveness_file() -> Path:
+    """The last liveness change that a command reported. `status` shows it."""
+    return STATE_DIR / "liveness.json"
+
+
+def liveness_text(p: Probe) -> str:
+    parts = [f"pid {p.pid}"]
+    if p.cpu_seconds is not None:
+        parts.append(f"CPU time {p.cpu_seconds} s")
+    parts.append(f"debug.log {p.log_size} bytes"
+                 + (f", last changed {p.log_age:.0f} s ago" if p.log_age is not None else ""))
+    return ", ".join(parts)
+
+
+def progressed(before: Probe | None, after: Probe) -> bool:
+    """True when the same process gained CPU time or debug.log changed size between two probes."""
+    if before is None or before.pid != after.pid:
+        return False
+    if before.cpu_seconds is not None and after.cpu_seconds is not None and after.cpu_seconds > before.cpu_seconds:
+        return True
+    return after.log_size != before.log_size
+
+
+class Pinger:
+    """Counts the not-responding probes in a row that show no progress."""
+
+    # The probe that made this process report the game as not responding; None while it responds.
+    # It is shared by all pingers of the process, so each change prints once in the command output.
+    reported: Probe | None = None
+
+    def __init__(self):
+        s = ping_settings()
+        self.interval, self.failures = float(s["interval"]), int(s["failures"])
+        self.failed: list[Probe] = []
+        self.last: Probe | None = None
+
+    def add(self, p: Probe) -> bool:
+        """Count one probe. Returns True when the count reaches the failure limit."""
+        # The first probe has nothing to compare with, so it counts when it reports Not Responding
+        stalled = p.responding is False and not progressed(self.last, p)
+        self.last = p
+        if stalled:
+            self.failed.append(p)
+        else:
+            self.failed = []
+        self.report(p)
+        return len(self.failed) >= self.failures
+
+    def report(self, p: Probe) -> None:
+        """Tell watchers when the game starts not responding and when it recovers.
+        The line goes to the command output (the job file) and to liveness.json for `status`."""
+        r = Pinger.reported
+        if r is not None and r.pid != p.pid:
+            # A new game process; the old report does not apply to it
+            Pinger.reported = r = None
+        # Report only a change: the first failure of the rule, or the first good probe after a report
+        if (r is None and len(self.failed) < self.failures) or (r is not None and self.failed):
+            return
+        clock = time.strftime('%H:%M:%S', time.localtime(p.time))
+        if r is None:
+            text = (f"game NOT RESPONDING at {clock}: no new CPU time and no debug.log change in "
+                    f"{len(self.failed)} probes, {self.interval:g} s apart; {liveness_text(p)}")
+            Pinger.reported = p
+        else:
+            how = "responding" if p.responding is not False else "busy, with progress"
+            cpu = ("" if p.cpu_seconds is None or r.cpu_seconds is None
+                   else f"CPU time +{p.cpu_seconds - r.cpu_seconds} s, ")
+            text = (f"game recovered at {clock} ({how}), {p.time - r.time:.0f} s after the report: "
+                    f"{cpu}debug.log +{p.log_size - r.log_size} bytes; {liveness_text(p)}")
+            Pinger.reported = None
+        print(text, flush=True)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = liveness_file().with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"pid": p.pid, "time": p.time, "text": text}))
+        os.replace(tmp, liveness_file())
+
+    def text(self) -> str:
+        lines = [f"{len(self.failed)} probes in a row, {self.interval:g} s apart, reported Not Responding "
+                 "with no new CPU time and no change in debug.log:"]
+        for p in self.failed:
+            lines.append(f"  {time.strftime('%H:%M:%S', time.localtime(p.time))} " + probe_text(p))
+        return "\n".join(lines)
+
+
+def ping_until_answer() -> str:
+    """Probe until the game responds or fails the ping rule. Returns "" when it responds, or the
+    list of failed probes. A busy game with progress keeps the loop going. Raises GameError when the game crashed."""
+    ping = Pinger()
+    while True:
+        p = probe()
+        if p.state == "crashed":
+            raise GameError(f"the game crashed: {probe_text(p)}")
+        if ping.add(p):
+            return ping.text()
+        if p.responding is not False:
+            return ""
+        time.sleep(ping.interval)
+
+
+class Liveness:
+    """Collects the probes that one wait takes, for the timeout message."""
+
+    def __init__(self):
+        self.crash_folder = newest_crash_folder()
+        self.ping = Pinger()
+        self.first: Probe | None = None
+        self.last: Probe | None = None
+        self.not_responding = 0.0          # seconds of the wait in the not-responding state
+        self.since: float | None = None    # first probe of the current not-responding run
+        self.saw_not_responding = False    # any probe of the wait reported Not Responding
+
+    def check(self) -> Probe:
+        """Take a probe. Raises GameError when the game crashed or quit."""
+        p = probe()
+        if p.state == "crashed":
+            raise GameError(f"the game crashed: {CRASH_REPORTER} is running (crash folder {p.crash_folder or 'none'})")
+        if p.crash_folder != self.crash_folder:
+            raise GameError(f"the game crashed: new crash folder {CRASH_DIR / p.crash_folder}")
+        if p.state == "not-running":
+            raise GameError("the game is not running (pdx-game launch starts it)")
+        # A game that fails the ping rule does not end the wait; the ping reports it
+        self.ping.add(p)
+        self.saw_not_responding = self.saw_not_responding or p.responding is False
+        if self.last and self.last.responding is False:
+            self.not_responding += p.time - self.last.time
+        if p.responding is False:
+            self.since = self.since or p.time
+        else:
+            self.since = None
+        self.first = self.first or p
+        self.last = p
+        return p
+
+    def text(self) -> str:
+        p = self.last
+        if p is None:
+            return ""
+        parts = [f"eu5.exe is {'responding' if p.responding else 'NOT RESPONDING'}"]
+        if self.since:
+            parts.append(f"not responding for the last {p.time - self.since:.0f} s")
+        if self.not_responding:
+            parts.append(f"{self.not_responding:.0f} s not responding during the wait")
+        if self.first is not p and p.cpu_seconds is not None and self.first.cpu_seconds is not None:
+            parts.append(f"CPU time +{p.cpu_seconds - self.first.cpu_seconds} s in {p.time - self.first.time:.0f} s")
+        if p.log_age is not None:
+            parts.append(f"debug.log last changed {p.log_age:.0f} s ago")
+        return "game: " + ", ".join(parts)
 
 
 # ---------------------------------------------------------------- bridge target
@@ -842,18 +1233,25 @@ def lines_from(text: str, needle: str) -> list[str]:
     return out
 
 
-def wait_for(tail: LogTail, token: str, timeout: float) -> str:
+def wait_for(tail: LogTail, token: str, timeout: float, check=None, live: "Liveness | None" = None) -> str:
+    """Wait for token in the log. check(text), when given, raises GameError to end the wait early.
+    live, when given, collects the probes of the wait for the caller."""
     start = time.time()
     last_pid_check = start
+    live = live or Liveness()
     while True:
         text = tail.poll()
         if token in text:
             return text
+        if check:
+            check(text)
         now = time.time()
         if now - start > timeout:
-            raise Timeout(f"no ack within {timeout:.0f} s")
-        if now - last_pid_check > 10:
-            require_running()
+            live.check()
+            raise Timeout(f"no ack within {timeout:.0f} s. {live.text()}")
+        if now - last_pid_check >= live.ping.interval:
+            # Stops early for a crash. A not-responding game only gets reported.
+            live.check()
             last_pid_check = now
         time.sleep(0.5)
 
@@ -924,9 +1322,23 @@ def effect_variable_touch(body: str) -> str:
     return "\tif = {\n\t\tlimit = {\n\t\t\talways = no\n" + "\n".join(reads) + "\n\t\t}\n" + "\n".join(sets) + "\n\t}\n"
 
 
+def run_once_guard(state: dict, key: str, name: str) -> str:
+    """Effect lines that remove the run-once guard of the previous command of this kind (key), and record
+    name as the current one. The guard variable has no expiry. A 30-day guard let the bridge run a
+    command twice: at speed 5 the game passes 30 days in about 3 s, before pdx-game rewrites the command
+    file. A run-to arm effect that ran again 30 days later restarted the pause timer, so
+    `run-to 1337-05-02` paused at 1337-06-02 (2026-12-02). The next command removes the guard instead,
+    after its own text has replaced the old command."""
+    prev = state.get(key)
+    state[key] = name
+    if not prev or prev == name:
+        return ""
+    return f"if = {{ limit = {{ has_global_variable = {prev} }} remove_global_variable = {prev} }}\n"
+
+
 def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], list[str]]:
     """Run an effect through the polling bridge. Returns (date, debug lines, error lines)."""
-    pid = require_running()
+    pid = require_responsive()
     woke = ensure_awake(state)
     if not woke:
         quiet_once(pid, state)
@@ -941,7 +1353,8 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
     wrapped = (
         "if = {\n"
         f"\tlimit = {{ NOT = {{ has_global_variable = agent_cmd_{cid} }} }}\n"
-        f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
+        f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes }}\n"
+        f"\t{run_once_guard(state, 'cmd_guard', f'agent_cmd_{cid}')}"
         f"{inner}\n"
         f"{VARIABLE_TOUCH}"
         f"{effect_variable_touch(body)}"
@@ -951,10 +1364,10 @@ def run_effect(body: str, timeout: float, state: dict) -> tuple[str, list[str], 
     write_bom(CMD_FILE, wrapped)
     try:
         text = wait_for(dtail, token, timeout)
-    except Timeout:
+    except Timeout as e:
         errors = [shift_lines(ln) for ln in lines_from(etail.poll(), "agent_cmd.txt")]
         write_bom(CMD_FILE, NOOP_TEXT)
-        raise Timeout("the effect gave no ack. If the game started before the bridge "
+        raise Timeout(f"the effect gave no ack: {e}\nIf the game started before the bridge "
                       "existed, it needs one restart."
                       + (" The bridge was asleep or missing, and the game did not reload it. "
                          "release --keep-bridge avoids the sleep." if woke else "")
@@ -980,15 +1393,17 @@ def run_console(commands: list[str], timeout: float, state: dict) -> str:
     return run_oneshot(lambda cid: cmd_armed_text(";".join(commands), cid), timeout, state)
 
 
-def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file: Path = ACK_FILE) -> str:
+def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file: Path = ACK_FILE,
+                check=None) -> str:
     """Arm the one-shot bridge and wait for its ack. Returns the game date.
 
     build(cid) returns the armed text. It runs agent_start.txt first and
     agent_ack.txt last, and uses oneshot_guard(cid) as its visible expression.
     With nudge, a missing start marker means the game missed the reload, so
     the file is written again. nudge=False is for text without a start marker.
+    check goes to the ack wait (see wait_for).
     """
-    pid = require_running()
+    pid = require_responsive()
     if ensure_awake(state):
         # An empty effect proves that the game reloaded the bridge files
         run_effect("", WAKE_GRACE, state)
@@ -1001,16 +1416,17 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file
     # The ack reads the variable it sets: a variable that no script reads
     # puts a "set but never used" line in error.log on every command.
     write_bom(ack_file,
-              f"set_global_variable = {{ name = agent_cack_{cid} value = yes days = 30 }}\n"
-              f"if = {{\n\tlimit = {{ has_global_variable = agent_cack_{cid} }}\n"
+              f"set_global_variable = {{ name = agent_cack_{cid} value = yes }}\n"
+              + run_once_guard(state, "cack_guard", f"agent_cack_{cid}")
+              + f"if = {{\n\tlimit = {{ has_global_variable = agent_cack_{cid} }}\n"
               f'\tdebug_log = "AGENT_CACK {cid} [GetDateString] {PADDING}"\n}}\n')
     dtail = LogTail(DEBUG_LOG)
     armed = build(cid)
     write_bom(target / CMD_GUI, armed)
     try:
         if nudge:
-            wait_for_reload(dtail, start_token, target, armed)
-        text = wait_for(dtail, token, timeout)
+            wait_for_reload(dtail, start_token, target, armed, timeout)
+        text = wait_for(dtail, token, timeout, check=check)
     finally:
         write_bom(target / CMD_GUI, CMD_IDLE_TEXT)
         write_bom(ack_file, NOOP_TEXT)
@@ -1018,19 +1434,40 @@ def run_oneshot(build, timeout: float, state: dict, nudge: bool = True, ack_file
     return parse_ack(text, token)
 
 
-def wait_for_reload(tail: LogTail, start_token: str, target: Path, armed: str) -> None:
-    """Wait for the start marker. Write the armed file again when it is late."""
-    for attempt in range(1, NUDGES + 1):
+def wait_for_reload(tail: LogTail, start_token: str, target: Path, armed: str, timeout: float) -> None:
+    """Wait for the start marker. Write the armed file again when it is late.
+    The game reloads the file only when its main thread is free. So a wait in which a probe saw
+    Not Responding is a busy game, not a missed reload. Only a responsive game uses up the NUDGES writes;
+    a busy game gets up to the command's timeout."""
+    misses = writes = 0
+    told = False
+    end = time.time() + timeout
+    while True:
+        live = Liveness()
         try:
-            wait_for(tail, start_token, NUDGE_AFTER)
+            wait_for(tail, start_token, NUDGE_AFTER, live=live)
             return
         except Timeout:
-            if attempt == NUDGES:
+            pass
+        if live.saw_not_responding:
+            if not told:
+                print(f"the game is busy and has not reloaded {CMD_GUI} yet; pdx-game keeps waiting", flush=True)
+                told = True
+            if time.time() > end:
+                raise Timeout(f"the game was busy and did not reload {CMD_GUI} within {timeout:.0f} s. "
+                              + live.text())
+        else:
+            misses += 1
+            if misses == NUDGES:
+                # 2026-12-04: a one-shot that failed this way worked on its first write a few minutes later,
+                # with no restart. So the message does not call the bridge broken.
                 raise GameError(
-                    f"the game did not reload {CMD_GUI} after {NUDGES} writes, so console "
-                    "commands cannot run. The polling bridge still works (effect, date). "
-                    "A game restart recovers the one-shot bridge; ask the user first.")
-            write_bom(target / CMD_GUI, armed + f"# rewrite {attempt}: the game missed a reload\n")
+                    f"the game did not reload {CMD_GUI} after {NUDGES} writes, so this console "
+                    "command did not run. The polling bridge still works (effect, date). A busy game "
+                    "reloads late, so try the command again. If one-shot commands keep failing "
+                    "while the game responds, a game restart recovers the one-shot bridge; ask the user first.")
+        writes += 1
+        write_bom(target / CMD_GUI, armed + f"# rewrite {writes}: the game missed a reload\n")
 
 
 def wait_for_lobby_reload(tail: LogTail, mark: str, lobby: Path, text: str) -> None:
@@ -1667,11 +2104,26 @@ def cmd_playset_create(args, state):
     print("    dlc:  " + ", ".join(d["paradoxAppId"] for d in new.get("DLC", []) if d.get("isEnabled")))
 
 
-def cmd_load(args, state):
+def game_start_refusal(what: str, args, command: str = "") -> str:
+    """Why launch or load cannot start the game now, or "". main runs it before it starts the job, and the
+    command runs it again when it starts, so a chain step sees the game as a quit step before it left it.
+    what: launch or load. command: the command line for the hint (default: the bare command)."""
     if not args.approved:
-        raise GameError("load needs --approved. Ask the user first, then pass it.")
-    if game_pid():
-        raise GameError("the game is already running")
+        return f"{what} needs --approved. Ask the user first, then pass it."
+    pid = game_pid()
+    if pid:
+        command = command or ("launch --approved" if what == "launch" else f"load {shlex.quote(args.save)} --approved")
+        return (f"the game is already running (pid {pid}), and {what} needs a stopped game. "
+                f"Quit it first, in one chain: pdx-game run \"quit --approved; {command}\"")
+    return ""
+
+
+def cmd_load(args, state):
+    refusal = game_start_refusal("load", args)
+    if refusal:
+        raise GameError(refusal)
+    if args.play and not args.observe:
+        raise GameError("--play enters observer mode first and then takes the country; drop --no-observe")
     warn_save_folder()
     name = args.save[:-4] if args.save.endswith(".eu5") else args.save
     save = SAVE_DIR / f"{name}.eu5"
@@ -1697,11 +2149,11 @@ def cmd_load(args, state):
     print(f"loading {save.name} ({save.stat().st_size / 1e6:.0f} MB) with bridge in mod '{state['target']}'",
           flush=True)
     start_game(LAUNCH_ARGS + ["-continuelastsave"], args.timeout, state)
-    # -continuelastsave opens the lobby on the save with no country selected. With --observe the lobby's
-    # Observe button picks observer mode before Start; without it, Start takes the save's preselected country.
+    # -continuelastsave opens the lobby on a save with no player country. With --observe the lobby copy turns
+    # Observe on (only when it is off) before Start; without it, Start takes the save's preselected country.
     in_game = player_in_game(state)
     if not in_game:
-        press_lobby_start(state, LOBBY_OBSERVE_CALLS if args.observe else LOBBY_START_CALLS)
+        press_lobby_start(state, observe=args.observe)
     # The game runs at the default speed 3 once the lobby closes; hold it before anything else
     set_pause_wish("agent_want_pause", 30, state)
     if args.observe:
@@ -1711,7 +2163,17 @@ def cmd_load(args, state):
             print("entered observer mode", flush=True)
         else:
             print("entered observer mode (lobby Observe)", flush=True)
-    elif not getattr(args, "keep_popups", False):
+    if args.play:
+        # An observer save has no country to preselect in the lobby, so the console command
+        # `tag` takes the country after the start (eu5.exe 1.4.9 registers it at 0x1498315a6).
+        tag = args.play.upper()
+        run_console([f"tag {tag}"], 60, state)
+        _, lines, _ = run_effect(f'if = {{ limit = {{ c:{tag} = {{ is_ai = no }} }} debug_log = "AGENT_PLAYING" }}',
+                                 30, state)
+        if not any("AGENT_PLAYING" in ln for ln in lines):
+            raise GameError(f"the console command `tag {tag}` did not make {tag} the player country")
+        print(f"playing as {tag}", flush=True)
+    if (args.play or not args.observe) and not getattr(args, "keep_popups", False):
         set_auto_popups(True, state)
     # The engine repeats its variable warnings after every command that follows; silence them first.
     quiet_warnings(state)
@@ -1726,8 +2188,18 @@ def cmd_load(args, state):
 
 # ---------------------------------------------------------------- CLI handlers
 def cmd_status(args, state):
-    pid = game_pid()
-    print(f"game: {'running, pid ' + str(pid) if pid else 'not running'}")
+    # status takes no lock, so it answers while a long command waits on the game
+    p = probe()
+    print(f"game: {probe_text(p)}")
+    holder = lock_holder()
+    print(f"lock: {'held by ' + holder if holder else 'free'}")
+    print(f"ping: {ping_rule_text(ping_settings())}")
+    try:
+        change = json.loads(liveness_file().read_text())
+    except (FileNotFoundError, ValueError):
+        change = {}
+    if change and change.get("pid") == p.pid:
+        print(f"liveness: last change {(time.time() - change['time']) / 60:.0f} min ago: {change['text']}")
     if state.get("asleep"):
         ago = (time.time() - state["asleep"]) / 60
         print(f"bridge: asleep for {ago:.0f} min in mod '{state.get('target')}'; "
@@ -1751,6 +2223,91 @@ def cmd_status(args, state):
     if launches:
         ago = time.time() - launches[-1]
         print(f"last launch: {ago / 60:.0f} min ago ({len(launches)} recorded)")
+
+
+def probe_text(p: Probe) -> str:
+    if p.state == "not-running":
+        return "not running" + (f"; newest crash folder {p.crash_folder}" if p.crash_folder else "")
+    parts = [f"{p.state}, pid {p.pid}" if p.pid else p.state]
+    if p.cpu_seconds is not None:
+        parts.append(f"CPU time {p.cpu_seconds} s")
+    if p.log_age is not None:
+        parts.append(f"debug.log last changed {p.log_age:.0f} s ago")
+    if p.crash_reporter:
+        parts.append(f"{CRASH_REPORTER} is open; newest crash folder {p.crash_folder}")
+    return ", ".join(parts)
+
+
+class AckScan:
+    """Finds the log time of the last bridge ack in what debug.log gains. Reads only new bytes."""
+
+    START = 8 << 20  # the first read looks at the last 8 MB only
+    ACK = re.compile(rb"\[(\d\d:\d\d:\d\d)\]\[[^\]]*\]: [^\n]*AGENT_C?ACK ")
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = max(0, self._size() - self.START)
+        self.last = ""
+
+    def _size(self) -> int:
+        try:
+            return self.path.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def poll(self) -> str:
+        size = self._size()
+        if size < self.offset:
+            self.offset = 0  # a new game session started the log again
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                while data := f.read(1 << 22):
+                    # Stop at the last full line, so a line cut between two reads is read whole next time
+                    cut = (data.rfind(b"\n") + 1 if len(data) == 1 << 22 else 0) or len(data)
+                    found = self.ACK.findall(data[:cut])
+                    if found:
+                        self.last = found[-1].decode()
+                    self.offset += cut
+                    f.seek(self.offset)
+        except FileNotFoundError:
+            pass
+        return self.last
+
+
+PROBE_FIELDS = ["time", "state", "responding", "cpu_seconds", "cpu_delta", "debug_log_size",
+                "debug_log_age", "crash_reporter", "crash_folder", "last_ack"]
+
+
+def cmd_probe(args, state):
+    """One liveness reading, or one CSV row per interval. Uses no lock and no bridge."""
+    acks = AckScan(DEBUG_LOG)
+    if not args.watch:
+        p = probe()
+        print(f"game: {probe_text(p)}")
+        print(f"last bridge ack: {acks.poll() or 'none in the last 8 MB of debug.log'}")
+        return 0
+    out = Path(args.out) if args.out else None
+    if out and not out.exists():
+        out.write_text(",".join(PROBE_FIELDS) + "\n")
+    prev = None
+    while True:
+        p = probe()
+        delta = (p.cpu_seconds - prev.cpu_seconds
+                 if prev and p.cpu_seconds is not None and prev.cpu_seconds is not None else "")
+        row = [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.time)), p.state,
+               "" if p.responding is None else int(p.responding),
+               "" if p.cpu_seconds is None else p.cpu_seconds, delta, p.log_size,
+               "" if p.log_age is None else f"{p.log_age:.1f}", int(p.crash_reporter),
+               p.crash_folder, acks.poll()]
+        line = ",".join(str(v) for v in row)
+        if out:
+            with open(out, "a") as f:
+                f.write(line + "\n")
+        else:
+            print(line, flush=True)
+        prev = p
+        time.sleep(max(0.0, args.watch - (time.time() - p.time)))
 
 
 def cmd_inject(args, state):
@@ -1841,12 +2398,16 @@ def launch_command(argv: list[str]) -> list[str]:
 def start_game(argv: list[str], timeout: float, state: dict) -> str:
     """Start eu5.exe with argv, record the launch and wait for the bridge to ack.
     Returns the game date of the ack."""
+    if tasklist_rows(CRASH_REPORTER):
+        # Steam does not start the game while the reporter of the last crash is open
+        raise GameError(f"{CRASH_REPORTER} is still open from a crash. Close it, then launch again")
     cid = new_id()
     token = f"AGENT_ACK {cid} "
     write_bom(CMD_FILE,
               "if = {\n"
               f"\tlimit = {{ NOT = {{ has_global_variable = agent_cmd_{cid} }} }}\n"
-              f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes days = 30 }}\n"
+              f"\tset_global_variable = {{ name = agent_cmd_{cid} value = yes }}\n"
+              f"\t{run_once_guard(state, 'cmd_guard', f'agent_cmd_{cid}')}"
               # A save keeps the globals: a save made at a slow tier would load at that tier
               + "".join("\t" + ln + "\n" for ln in poll_effect(DEFAULT_POLL).splitlines())
               + f'\tdebug_log = "AGENT_ACK {cid} [GetDateString] {PADDING}"\n'
@@ -1862,8 +2423,12 @@ def start_game(argv: list[str], timeout: float, state: dict) -> str:
     save_state(state)
     t0 = time.time()
     print(f"launched with {' '.join(argv)}; waiting for the bridge", flush=True)
-    time.sleep(5)
-    require_running()
+    # Right after a quit, Steam can take more than a minute to start eu5.exe again.
+    # On 2026-11-24 one check after 5 s failed three loads whose games did start.
+    while not game_pid():
+        if time.time() - t0 > GAME_START_WAIT:
+            raise GameError(f"eu5.exe did not start within {GAME_START_WAIT} s")
+        time.sleep(2)
     try:
         text = wait_for(dtail, token, timeout)
     finally:
@@ -1882,30 +2447,34 @@ def player_in_game(state: dict) -> bool:
     return any("AGENT_IN_GAME" in ln for ln in lines)
 
 
-def press_lobby_start(state: dict, calls: list[str] = LOBBY_START_CALLS) -> None:
+def press_lobby_start(state: dict, observe: bool = False) -> None:
     """Press the single-player Start button through a copy of the lobby file, and wait for the
-    lobby-closed ack. A new game (-play) and a loaded save (-continuelastsave) both open the lobby."""
+    lobby-closed ack. A new game (-play) and a loaded save (-continuelastsave) both open the lobby.
+    With observe, the copy turns Observe on first, and Start enters observer mode."""
     lobby = bridge_target(state) / LOBBY_GUI
     t1 = time.time()
-    lobby_text = lobby_start_text(calls)
+    lobby_text = lobby_start_text(LOBBY_OBSERVE_CALLS if observe else LOBBY_START_CALLS, observe)
     lid = new_id()
     write_bom(LOBBY_MARK_FILE, f'debug_log = "AGENT_LOBBY {lid} {PADDING}"\n')
+    for key in LOBBY_SCREENS:
+        write_bom(lobby_screen_file(key), f'debug_log = "AGENT_LOBBY_SCREEN {lid} {key} {PADDING}"\n')
     ltail = LogTail(DEBUG_LOG)
     write_bom(lobby, lobby_text)
     try:
         wait_for_lobby_reload(ltail, f"AGENT_LOBBY {lid} ", lobby, lobby_text)
-        run_oneshot(lobby_closed_ack_text, 120, state, ack_file=LOBBY_ACK_FILE)
+        run_oneshot(lobby_closed_ack_text, 120, state, ack_file=LOBBY_ACK_FILE, check=lobby_stuck_check(lid))
     finally:
         lobby.unlink(missing_ok=True)
         write_bom(LOBBY_MARK_FILE, NOOP_TEXT)
+        for key in LOBBY_SCREENS:
+            write_bom(lobby_screen_file(key), NOOP_TEXT)
     print(f"lobby closed after {time.time() - t1:.0f} s", flush=True)
 
 
 def cmd_launch(args, state):
-    if not args.approved:
-        raise GameError("launch needs --approved. Ask the user first, then pass it.")
-    if game_pid():
-        raise GameError("the game is already running")
+    refusal = game_start_refusal("launch", args)
+    if refusal:
+        raise GameError(refusal)
     warn_save_folder()
     if not args.no_lint:
         lint_gate()
@@ -2034,12 +2603,20 @@ def print_effect_result(date, out, errors, decode_markup=False):
             print("  " + ln)
 
 
+def missing_effect_file(script: str) -> None:
+    """Raise GameError when script looks like a file name but no such file exists. Without this check the
+    file name ran as effect text and gave only an error.log line."""
+    if re.fullmatch(r"[^{}=\"'\n]+\.txt", script.strip()) and not Path(script.strip()).is_file():
+        raise GameError(f"there is no effect file '{script}' (a relative path starts at {os.getcwd()})")
+
+
 def cmd_effect(args, state):
     def is_file(text):
         try:
             return Path(text).is_file()
         except OSError:          # effect text longer than a path may be
             return False
+    missing_effect_file(args.script)
     body = sys.stdin.read() if args.script == "-" else (
         Path(args.script).read_text(encoding="utf-8-sig") if is_file(args.script)
         else args.script)
@@ -2444,6 +3021,35 @@ def cmd_run_to(args, state):
     date. The bridge then logs the stop marker (agent_stop_marker), and run-to holds the pause and saves when asked.
     While the game runs, run-to asks for its slow poll tier and reads the date only every --poll seconds, to see
     that no other command took control. Each step takes the lock on its own, so other commands run between steps."""
+    # Check every checkpoint before the first game contact: a word that is not a date fails here
+    for text in args.checkpoints:
+        if not re.fullmatch(r"\+\d+[dmy](:.*)?", text):
+            try:
+                parse_checkpoint(text)
+            except GameError:
+                raise GameError(f"run-to takes only checkpoint dates, and '{text}' is not one. A checkpoint is "
+                                "DATE or DATE:SAVE, with DATE like 1342-01-01 or a span like +30d, +6m, +2y.\n"
+                                f"To run other commands after a run-to, use one chain: {CHAIN_EXAMPLE}")
+    # One run-to at a time. A second run-to replaces the first one's pause timer and stop marker, so the first
+    # one ran on to the second one's date (2026-12-02: run-to 1337-04-16 stopped at 1337-05-01).
+    claim, owner = claim_single(STATE_DIR / RUN_TO_PID)
+    if claim is None:
+        job, _ = holder_job(owner)
+        raise GameError(f"another run-to is running ({owner}). Two run-tos at once overrun each other's dates.\n"
+                        + (f"Next: {wait_hint(job)}. When that wait ends, run this run-to again.\n"
+                           if job else "")
+                        + "One call can stop at several dates: pdx-game run-to 1337-04-16 1337-05-01, or a chain: "
+                        "pdx-game run \"run-to 1337-04-16; effect f.txt; run-to 1337-05-01; effect f.txt\"")
+    try:
+        run_to_checkpoints(args)
+    finally:
+        free_single(claim)
+
+
+RUN_TO_PID = "run-to.pid"
+
+
+def run_to_checkpoints(args) -> None:
     slow = tier_at_most(args.poll)
     try:
         start = locked_step(lambda st: (request_poll(st, DEFAULT_POLL), script_date(st))[1])
@@ -2626,7 +3232,9 @@ def claim_single(path: Path):
         return None, owner or "owner unknown"
     fh.seek(0)
     fh.truncate()
-    fh.write(f"pid {os.getpid()}, started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    job = os.environ.get(JOB_ENV)
+    fh.write((f"job {job}, " if job else "") + f"pid {os.getpid()}, command '{' '.join(sys.argv[1:])[:120]}', "
+             f"started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
     fh.flush()
     return fh, ""
 
@@ -2824,25 +3432,872 @@ def cmd_action(args, state):
                                  args.timeout, state)
     print_gui_result(date, errors)
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="pdx-game", description=__doc__.split("\n\n")[0])
-    sub = ap.add_subparsers(dest="cmd", required=True)
+
+# ---------------------------------------------------------------- headless runs
+# A headless run starts eu5.exe directly, with no graphics, sound or lobby, as an observer game that runs a set
+# number of months and then exits. The bridge, console and GUI commands do not apply to it.
+# A direct start without Steam turns off the store-checked DLC in playsets.json (see launch_command). So each
+# run gets its own user folder with its own playsets.json, and the real user folder is never touched.
+# The registry in STATE_DIR/headless holds one record per run. game_pid and probe skip the pids of running
+# headless games, so the commands for the user's game never pick a headless game.
+HEADLESS_ROOT = (Path(os.environ["PDX_HEADLESS_ROOT"]) if os.environ.get("PDX_HEADLESS_ROOT")
+                 else USER_DIR.parents[1] / "eu5_headless")
+HEADLESS_MOD = Path(os.environ.get("PDX_HEADLESS_MOD") or USER_DIR / "mod" / "MEIOU and Taxes")
+# No -skip_checksum: with it the game reports an incorrect DLC checksum and turns every DLC off.
+HEADLESS_FLAGS = ["-nographics", "-nosounds", "-nopopup", "-force_text_save"]
+# Steam reads the app id from the environment, so the game finds Steam without a Steam launch.
+STEAM_APP_ID = "3450310"
+HEADLESS_DLC = ["d000_shared", "d017_sacred_sites_pack", "d008_fate_of_the_phoenix",
+                "d015_ancient_monuments_pack", "d009_across_the_pillars"]
+HEADLESS_SETTINGS = {
+    "Game": {"autosave": "never", "skip_welcome_new_game": True, "first_time_playing": False,
+             "save_when_exiting": False},
+    "Graphics": {"maximize_tick_speed": True, "setting_framerate_cap": "off"},
+}
+# A run has no lobby, so the game takes its rules from the "LastAppliedRules" preset in
+# player/game_rules/presets.txt of the run's user folder. A rule left out keeps its default.
+# Vanilla prohibits country change, so a save from a run could not be played as any country.
+HEADLESS_RULES = {"country_change": "country_change_allowed"}
+HEADLESS_POLL = 10
+NEW_YEAR = "NEW YEAR:"
+AFTER_LOBBY_ERROR = "jomini_scriptvalue.cpp:1965"
+
+
+def headless_registry() -> Path:
+    return STATE_DIR / "headless"
+
+
+def read_runs() -> list[dict]:
+    """All run records, oldest first."""
+    folder = headless_registry()
+    if not folder.is_dir():
+        return []
+    runs = []
+    for p in sorted(folder.glob("*.json")):
+        try:
+            runs.append(json.loads(p.read_text()))
+        except ValueError:
+            continue
+    return runs
+
+
+def write_run(run: dict) -> None:
+    folder = headless_registry()
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f"{run['name']}.tmp"
+    tmp.write_text(json.dumps(run, indent=1))
+    tmp.replace(folder / f"{run['name']}.json")
+
+
+def find_run(name: str) -> dict:
+    for run in read_runs():
+        if run["name"] == name:
+            return run
+    raise GameError(f"no headless run '{name}' (pdx-game headless list shows them)")
+
+
+def headless_pids() -> set[int]:
+    """The Windows pids of headless games that have not ended."""
+    return {run["pid"] for run in read_runs() if run.get("pid") and "ended" not in run}
+
+
+def win_dir(folder: Path) -> str:
+    """A WSL path on a Windows drive as a Windows path with backslashes and no trailing slash."""
+    if not re.match(r"^/mnt/[a-z]/", str(folder) + "/"):
+        raise GameError(f"{folder} is not on a Windows drive (/mnt/<drive>/...); eu5.exe cannot read it")
+    return game_mod_path(folder).rstrip("/").replace("/", "\\")
+
+
+def headless_mod_path(spec: str | Path) -> str:
+    """The playsets.json form of a mod folder given as a WSL or a Windows path."""
+    folder = win_to_wsl(str(spec))
+    if not folder.is_absolute():
+        folder = folder.resolve()
+    win_dir(folder)
+    return game_mod_path(folder)
+
+
+def headless_playsets(mod_paths: list[str], dlc: list[str]) -> dict:
+    return {"file_version": "1.0.0", "playsets": [{
+        "name": "Headless", "isActive": True, "isAutomaticallySorted": True,
+        "orderedListMods": [{"path": p, "isEnabled": True} for p in mod_paths],
+        "DLC": [{"paradoxAppId": d, "isEnabled": True} for d in dlc]}]}
+
+
+def headless_rules(specs: list[str]) -> dict[str, str]:
+    """The default rules with each RULE=SETTING from --rule on top."""
+    rules = dict(HEADLESS_RULES)
+    for spec in specs:
+        key, sep, value = spec.partition("=")
+        if not (sep and key.strip() and value.strip()):
+            raise GameError(f"--rule takes RULE=SETTING, like country_change=country_change_allowed; got {spec!r}")
+        rules[key.strip()] = value.strip()
+    return rules
+
+
+def headless_rules_preset(rules: dict[str, str]) -> str:
+    """presets.txt with one "LastAppliedRules" preset. The game reads each setting by its own name."""
+    return ('game_rules_preset={\n\tname="LastAppliedRules"\n'
+            f'\tsetting={{ {" ".join(rules.values())} }}\n\tironman=no\n}}\n')
+
+
+def write_headless_config(userdir: Path, mod_paths: list[str], dlc: list[str], rules: dict[str, str]) -> None:
+    """Write pdx_settings.json, playsets.json and the rule preset into a run's user folder.
+    The game writes the json files without a BOM and presets.txt with one."""
+    userdir.mkdir(parents=True, exist_ok=True)
+    (userdir / "pdx_settings.json").write_text(json.dumps(HEADLESS_SETTINGS, indent=2), encoding="utf-8")
+    (userdir / "playsets.json").write_text(json.dumps(headless_playsets(mod_paths, dlc), indent="\t"),
+                                           encoding="utf-8")
+    presets = userdir / "player" / "game_rules" / "presets.txt"
+    presets.parent.mkdir(parents=True, exist_ok=True)
+    presets.write_text(headless_rules_preset(rules), encoding="utf-8-sig")
+
+
+def save_dates_arg(dates: list[str]) -> str:
+    """-handsoff_save_at_dates takes dates as 1347.04.01 or a bare year, joined by '|'."""
+    return "|".join(d.replace("-", ".") for d in dates)
+
+
+def headless_args(userdir_win: str, months: int, seed: int, save_at: list[str], extra: list[str]) -> list[str]:
+    argv = [*HEADLESS_FLAGS, f"-seed={seed}", f"-timed_handsoff={months}"]
+    if save_at:
+        argv.append(f"-handsoff_save_at_dates={save_dates_arg(save_at)}")
+    return [*argv, f"-userdir={userdir_win}", *extra]
+
+
+def start_headless_process(argv: list[str]) -> int:
+    """Start eu5.exe directly with Start-Process and return its Windows pid."""
+    def ps(text: str) -> str:
+        return "'" + text.replace("'", "''") + "'"
+    exe = win_dir(GAME_BIN) + "\\eu5.exe"
+    command = (f"(Start-Process -FilePath {ps(exe)} -WorkingDirectory {ps(win_dir(GAME_BIN))} "
+               f"-ArgumentList {ps(subprocess.list2cmdline(argv))} -PassThru).Id")
+    env = dict(os.environ, SteamAppId=STEAM_APP_ID, SteamGameId=STEAM_APP_ID)
+    env["WSLENV"] = ":".join(filter(None, ["SteamAppId:SteamGameId", os.environ.get("WSLENV")]))
+    proc = subprocess.run(["powershell.exe", "-NoProfile", "-Command", command],
+                          capture_output=True, text=True, cwd="/mnt/c", env=env)
+    out = proc.stdout.strip()
+    if proc.returncode or not out.isdigit():
+        raise GameError("eu5.exe did not start: " + (proc.stderr or proc.stdout).strip()[:400])
+    return int(out)
+
+
+def win_pid_alive(pid: int) -> bool:
+    out = subprocess.run(["tasklist.exe", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                         capture_output=True, text=True, cwd="/mnt/c").stdout
+    return f'"{pid}"' in out
+
+
+def run_state(run: dict) -> str:
+    if "ended" in run:
+        return "stopped" if run.get("stopped") else "ended"
+    return "running" if win_pid_alive(run["pid"]) else "gone"
+
+
+def grep_lines(path: Path, needle: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return [ln.rstrip("\n") for ln in fh if needle in ln]
+    except FileNotFoundError:
+        return []
+
+
+def run_saves(userdir: Path) -> list[Path]:
+    folder = userdir / "save games"
+    return sorted(folder.glob("*.eu5")) if folder.is_dir() else []
+
+
+def headless_report(run: dict) -> str:
+    """Where a run keeps its saves and logs, and the checks of a clean start."""
+    userdir = Path(run["userdir"])
+    logs = userdir / "logs"
+    matched = grep_lines(logs / "debug.log", "successfully matched")
+    mounted = grep_lines(logs / "debug.log", "Mounted Data:")
+    years = grep_lines(logs / "game.log", NEW_YEAR)
+    errors = grep_lines(logs / "error.log", "")
+    lobby = [ln for ln in errors if AFTER_LOBBY_ERROR in ln]
+    crashes = sorted(p.name for p in (userdir / "crashes").glob("*")) if (userdir / "crashes").is_dir() else []
+    lines = [f"run {run['name']}: {run_state(run)}, {run['months']} months, seed {run['seed']}",
+             f"  user folder: {userdir}",
+             f"  logs:        {logs}",
+             f"  saves:       {userdir / 'save games'}"]
+    lines += [f"    {p.name} ({p.stat().st_size / 1e6:.0f} MB)" for p in run_saves(userdir)]
+    lines += [f"  mod matched: {LOG_PREFIX.sub('', ln)}" for ln in matched] or ["  mod matched: NO 'successfully matched' line"]
+    mod_mounts = dict.fromkeys(LOG_PREFIX.sub("", ln) for ln in mounted
+                               if any(m.rstrip("/").lower() in ln.lower() for m in run.get("mods", [])))
+    lines += [f"  mounted:     {ln}" for ln in mod_mounts] or ["  mounted:     NO 'Mounted Data' line for the mods"]
+    try:
+        dlc = json.loads((userdir / "playsets.json").read_text(encoding="utf-8-sig"))["playsets"][0].get("DLC", [])
+        on = sum(1 for d in dlc if d.get("isEnabled"))
+        # eu5.exe without Steam turns the DLC off in its playsets.json at start (seen 2026-12-09)
+        lines.append(f"  DLC enabled: {on} of {len(dlc)} in the run's playsets.json")
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    lines.append(f"  last year:   {LOG_PREFIX.sub('', years[-1]) if years else 'no NEW YEAR line yet'}")
+    lines.append(f"  error.log:   {len(errors)} lines, {len(lobby)} with {AFTER_LOBBY_ERROR}")
+    if crashes:
+        lines.append(f"  crashes:     {', '.join(crashes)}")
+    return "\n".join(lines)
+
+
+def cmd_headless_start(args, state):
+    root = Path(args.root) if args.root else HEADLESS_ROOT
+    name = args.name or f"{time.strftime('%Y%m%d-%H%M%S')}-s{args.seed}"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise GameError("a run name uses letters, digits, '_', '.' and '-' only")
+    if any(r["name"] == name for r in read_runs()):
+        raise GameError(f"a headless run named {name} already exists")
+    userdir = root / name
+    if userdir.exists():
+        raise GameError(f"{userdir} already exists")
+    mods = []
+    for spec in args.mod or [HEADLESS_MOD]:
+        path = headless_mod_path(spec)
+        if not (win_to_wsl(path) / ".metadata" / "metadata.json").is_file():
+            raise GameError(f"{path} has no .metadata/metadata.json")
+        mods.append(path)
+    rules = headless_rules(args.rule or [])
+    write_headless_config(userdir, mods, args.dlc or HEADLESS_DLC, rules)
+    argv = headless_args(win_dir(userdir), args.months, args.seed, args.save_at or [], args.extra or [])
+    run = {"name": name, "userdir": str(userdir), "months": args.months, "seed": args.seed, "mods": mods,
+           "rules": rules, "argv": argv, "job": os.environ.get(JOB_ENV, ""), "started": time.time()}
+    write_run(run)
+    run["pid"] = start_headless_process(argv)
+    write_run(run)
+    print(f"headless run {name} started: eu5.exe pid {run['pid']}\n  {' '.join(argv)}", flush=True)
+    t0, seen = time.time(), 0
+    while True:
+        alive = win_pid_alive(run["pid"])
+        years = grep_lines(userdir / "logs" / "game.log", NEW_YEAR)
+        for line in years[seen:]:
+            print(f"[{(time.time() - t0) / 60:5.1f} min] {LOG_PREFIX.sub('', line)}", flush=True)
+        seen = len(years)
+        if not alive:
+            break
+        time.sleep(HEADLESS_POLL)
+    run = find_run(name)
+    run["ended"] = time.time()
+    write_run(run)
+    print(f"eu5.exe exited after {(run['ended'] - run['started']) / 60:.1f} min", flush=True)
+    print(headless_report(run))
+
+
+def cmd_headless_list(args, state):
+    runs = read_runs()
+    if not runs:
+        print(f"no headless runs. Runs go to {HEADLESS_ROOT}")
+        return
+    for run in runs:
+        years = grep_lines(Path(run["userdir"]) / "logs" / "game.log", NEW_YEAR)
+        last = LOG_PREFIX.sub("", years[-1]) if years else "no NEW YEAR yet"
+        print(f"{run['name']}  {run_state(run)}  {run['months']} months  seed {run['seed']}  "
+              f"saves {len(run_saves(Path(run['userdir'])))}  {last}  {run['userdir']}")
+
+
+def cmd_headless_show(args, state):
+    print(headless_report(find_run(args.name)))
+
+
+def cmd_headless_stop(args, state):
+    run = find_run(args.name)
+    if run_state(run) != "running":
+        raise GameError(f"run {args.name} is not running")
+    subprocess.run(["taskkill.exe", "/PID", str(run["pid"]), "/F"], capture_output=True, cwd="/mnt/c")
+    run.update({"ended": time.time(), "stopped": True})
+    write_run(run)
+    print(f"stopped run {args.name} (eu5.exe pid {run['pid']})")
+
+
+def cmd_headless_clean(args, state):
+    runs = read_runs()
+    names = set(args.names)
+    unknown = names - {r["name"] for r in runs}
+    if unknown:
+        raise GameError(f"no headless run named {', '.join(sorted(unknown))}")
+    doomed = [r for r in runs if r["name"] in names or (args.ended and "ended" in r)]
+    if not doomed:
+        print("nothing to clean. Name runs, or pass --ended for every run that ended")
+        return
+    running = [r["name"] for r in doomed if run_state(r) == "running"]
+    if running:
+        raise GameError(f"run {', '.join(running)} has not ended; pdx-game headless stop NAME ends it first")
+    for r in doomed:
+        print(f"{r['name']}  {r['userdir']}")
+    if not args.approved:
+        print(f"{len(doomed)} run folder(s). Add --approved to send them to the Recycle Bin")
+        return
+    for r in doomed:
+        if Path(r["userdir"]).exists():
+            path = to_win(Path(r["userdir"])).replace("'", "''")
+            proc = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                                   "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; "
+                                   f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{path}', "
+                                   "'OnlyErrorDialogs', 'SendToRecycleBin')"],
+                                  capture_output=True, text=True, cwd="/mnt/c")
+            if proc.returncode:
+                raise GameError("recycle failed: " + (proc.stderr or proc.stdout).strip()[:400])
+        (headless_registry() / f"{r['name']}.json").unlink(missing_ok=True)
+    print(f"sent {len(doomed)} run folder(s) to the Recycle Bin")
+
+
+# ---------------------------------------------------------------- background jobs
+# Every command that can hang runs as a detached job. The caller gets the job id and the one next step at
+# once, so no caller sits in a long command. Only one game job runs at a time: a command that finds one
+# still running starts nothing and names it. Several commands in order go in one `run` chain, which is
+# one job. The job writes its output and exit code to files under STATE_DIR/jobs. The job process finds its job id in JOB_ENV and runs the command in place.
+# FOREGROUND holds the commands that take no command lock and do not wait on the bridge or the game.
+# idle-sleep is here because note_use already starts it as a detached process.
+FOREGROUND = {"status", "probe", "ping", "wait", "job", "jobs", "saves", "savedata", "battle-sim", "idle-sleep"}
+JOB_ENV = "PDX_GAME_JOB"
+
+
+def add_ping_overrides(parser) -> None:
+    """The flags of every command that can hang: the ping overrides."""
+    parser.add_argument("--ping-interval", type=float, metavar="SECONDS",
+                        help="seconds between liveness probes for this command (default: `pdx-game ping`)")
+    parser.add_argument("--ping-failures", type=int, metavar="N",
+                        help="probes in a row with Not Responding and no progress before this command reports "
+                             "the game as not responding; the command keeps waiting (default: `pdx-game ping`)")
+
+
+def cmd_ping(args, state):
+    """Show or set the ping rule. It writes its own file, so it needs no lock."""
+    s = ping_settings()
+    if args.interval is not None or args.failures is not None:
+        if (args.interval is not None and args.interval <= 0) or (args.failures is not None and args.failures < 1):
+            raise GameError("--interval must be above 0 and --failures at least 1")
+        try:
+            saved = json.loads(ping_file().read_text())
+        except (FileNotFoundError, ValueError):
+            saved = {}
+        if args.interval is not None:
+            saved["interval"] = args.interval
+        if args.failures is not None:
+            saved["failures"] = args.failures
+        ping_file().parent.mkdir(parents=True, exist_ok=True)
+        tmp = ping_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved))
+        tmp.replace(ping_file())
+        s = ping_settings()
+    print(f"ping: {ping_rule_text(s)}")
+
+
+def ping_rule_text(s: dict) -> str:
+    return (f"reported as not responding after {s['failures']} failed probes in a row, {s['interval']:g} s apart "
+            f"(defaults {PING_DEFAULTS['failures']} and {PING_DEFAULTS['interval']:g} s)")
+JOB_RUNNING = 3   # the exit code of `wait` and `job` while the job still runs
+
+
+def wait_hint(job_id: str) -> str:
+    """The one way to wait for a job to end. A plain `wait` returns within 60 s, and a shell loop around it
+    spun forever on a job that had failed (2026-12-02), so the hint never says to repeat a wait."""
+    return (f"run `pdx-game wait {job_id} --until-done` as a background command. It ends when the job ends "
+            "and exits with the job's own exit code. Do not repeat `wait` in a shell loop")
+
+
+def jobs_dir() -> Path:
+    return STATE_DIR / "jobs"
+
+
+def read_job(job_id: str) -> dict:
+    try:
+        return json.loads((jobs_dir() / f"{job_id}.json").read_text())
+    except FileNotFoundError:
+        raise GameError(f"no job '{job_id}' (pdx-game jobs lists them)")
+
+
+def write_job(job: dict) -> None:
+    path = jobs_dir() / f"{job['id']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=1))
+    tmp.replace(path)
+
+
+def job_ids() -> list[str]:
+    """Job ids, oldest first. An id starts with the start time, so the name order is the time order."""
+    if not jobs_dir().is_dir():
+        return []
+    return sorted(p.stem for p in jobs_dir().glob("*.json"))
+
+
+def job_status(job: dict) -> str:
+    if "exit" in job:
+        return f"done, exit {job['exit']}"
+    if pid_alive(job["pid"]):
+        return f"running for {time.time() - job['started']:.0f} s"
+    return "ended without an exit code (the job process was killed)"
+
+
+# Commands that watch the game beside other jobs. They take the lock only for a short read, so they
+# neither block nor wait for a game job.
+MONITORS = {"watch", "stall-watch"}
+# Commands that run beside game jobs: the monitors, and headless runs, which never use the user's game.
+NOT_GAME_JOBS = MONITORS | {"headless"}
+
+
+def start_job(args, argv: list[str]) -> str:
+    """Start the command in a detached child. Returns the job id."""
+    jobs_dir().mkdir(parents=True, exist_ok=True)
+    base = f"{time.strftime('%Y%m%d-%H%M%S')}-{args.cmd}"
+    job_id, n = base, 1
+    while (jobs_dir() / f"{job_id}.json").exists():
+        n += 1
+        job_id = f"{base}-{n}"
+    out = jobs_dir() / f"{job_id}.out"
+    if args.cmd == "effect" and args.script == "-":
+        # The child cannot read the caller's stdin after the caller returns
+        script = jobs_dir() / f"{job_id}.effect.txt"
+        script.write_text(sys.stdin.read(), encoding="utf-8")
+        argv[len(argv) - 1 - argv[::-1].index("-")] = str(script)
+    with open(out, "w") as fh:
+        proc = subprocess.Popen([sys.executable, "-m", "pdx_game.cli", *argv],
+                                stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                                env={**os.environ, JOB_ENV: job_id, "PYTHONUNBUFFERED": "1"})
+    write_job({"id": job_id, "command": " ".join(argv), "pid": proc.pid,
+               "started": time.time(), "out": str(out)})
+    return job_id
+
+
+def job_trailer(job_id: str) -> str:
+    return f"[pdx-game job {job_id}] exit "
+
+
+def follow_job(job_id: str, deadline: float | None = None) -> int | None:
+    """Print the job's output as it grows, until the job ends or the deadline passes. Leaves out the
+    exit-code line. Returns the exit code, 1 for a job killed without one, or None at the deadline."""
+    job = read_job(job_id)
+    trailer = job_trailer(job_id)
+    offset, rest = 0, b""
+
+    def drain():
+        nonlocal offset, rest
+        try:
+            with open(job["out"], "rb") as f:
+                f.seek(offset)
+                data = f.read()
+        except FileNotFoundError:
+            return
+        offset += len(data)
+        lines = (rest + data).split(b"\n")
+        rest = lines.pop()
+        for line in lines:
+            text = line.decode("utf-8", errors="replace")
+            if not text.startswith(trailer):
+                print(text, flush=True)
+    while True:
+        drain()
+        job = read_job(job_id)
+        if "exit" in job or not pid_alive(job["pid"]):
+            drain()
+            if rest and not rest.decode(errors="replace").startswith(trailer):
+                print(rest.decode("utf-8", errors="replace"), flush=True)
+            return job.get("exit", 1)
+        if deadline is not None and time.time() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
+def running_game_job() -> dict | None:
+    """The newest job that still runs and is not a monitor, or None."""
+    for job_id in reversed(job_ids()):
+        try:
+            job = read_job(job_id)
+        except (GameError, ValueError):
+            continue
+        if "exit" not in job and job["command"].split()[0] not in NOT_GAME_JOBS and pid_alive(job["pid"]):
+            return job
+    return None
+
+
+def run_as_job(args, argv: list[str]) -> int:
+    """The caller side of every command that can hang: refuse while a game job runs, else start the job and
+    print its id and the one next step. The check and the start run under one file lock, so two callers
+    at the same moment cannot both start."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "start.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        busy = None if args.cmd in NOT_GAME_JOBS else running_game_job()
+        if busy:
+            print(f"error: job {busy['id']} (`{busy['command'][:80]}`) still runs and holds the game, "
+                  "so pdx-game started nothing.\n"
+                  f"Next: {wait_hint(busy['id'])}. When that wait ends, run this command again.\n"
+                  f"To run several commands in order, put them in one chain: {CHAIN_EXAMPLE}", file=sys.stderr)
+            return 1
+        job_id = start_job(args, argv)
+    print(f"job {job_id} started: {' '.join(argv)[:100]}\n"
+          f"Next: {wait_hint(job_id)}.")
+    if args.cmd not in ("run", "headless"):
+        print(f"Start no other game command until then. To run several commands in order, use one chain: "
+              f"{CHAIN_EXAMPLE}")
+    return 0
+
+
+def finish_job(job_id: str, code: int) -> None:
+    """Called in the job process: record the exit code after the command's own output."""
+    print(f"{job_trailer(job_id)}{code}", flush=True)
+    try:
+        job = read_job(job_id)
+    except GameError:
+        return
+    job.update({"exit": code, "ended": time.time()})
+    write_job(job)
+
+
+def cmd_wait(args, state):
+    """Print a job's output and state. `wait` waits up to 60 s, `job` not at all, and `wait --until-done` until
+    the job ends."""
+    ids = job_ids()
+    if not ids:
+        raise GameError("there are no jobs yet")
+    job_id = args.id
+    if not job_id and args.until_done:
+        # A wait with no end must not guess its job
+        raise GameError("wait --until-done needs the job id: pdx-game wait ID --until-done. "
+                        f"The newest job is {ids[-1]}; `pdx-game jobs` lists them")
+    if not job_id:
+        job_id = ids[-1]
+        print(f"no job id given; showing the newest job, {job_id} (`{read_job(job_id)['command'][:80]}`)",
+              file=sys.stderr, flush=True)
+    elif job_id not in ids:
+        raise GameError(f"there is no job '{job_id}'. The newest job is {ids[-1]}; `pdx-game jobs` lists them")
+    code = follow_job(job_id, None if args.until_done else time.time() + args.timeout)
+    if code is None:
+        job = read_job(job_id)
+        print(f"job {job_id} is STILL RUNNING ({job_status(job)}); it has not finished.\n"
+              f"Next: {wait_hint(job_id)}.")
+        return JOB_RUNNING
+    print(f"job {job_id}: {job_status(read_job(job_id))}")
+    return code
+
+
+def cmd_jobs(args, state):
+    for job_id in job_ids()[-args.n:]:
+        job = read_job(job_id)
+        print(f"{job_id}  pid {job['pid']}  {job_status(job)}  {job['command'][:80]}")
+
+
+# ---------------------------------------------------------------- chains
+# `pdx-game run "STEP; STEP; ..."` runs pdx-game commands in order in one job that holds the command lock
+# from the first step to the last. So no other command can come between two steps, and the caller writes
+# no shell loop. Steps split at ";" and at line ends. `every SPAN until DATE { STEPS }` repeats STEPS after
+# a run-to to each date SPAN apart. Each step's output goes to its own file, named by the game date.
+CHAIN_DENY = {"run", "headless", "watch", "stall-watch", "status", "probe", "ping", "wait", "job", "jobs", "idle-sleep"}
+CHAIN_PUNCT = ";{}\n"
+EVERY_SPAN = re.compile(r"\+?(\d+)([dmy])")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December")
+DATE_PATTERN = r"(?:(\d{3,4})-(\d\d)-(\d\d)|(\d{1,2}) (" + "|".join(MONTHS) + r"),? (\d{3,4}))\b"
+# The game date that a step reports: "ok, game date 3 April, 1337", "paused at 1337-05-01", "saved at ..."
+STEP_DATE = re.compile(r"(?:\bat|game date) " + DATE_PATTERN)
+CHAIN_EXAMPLE = 'pdx-game run "run-to 1337-04-16; effect f.txt; run-to +14d; effect f.txt"'
+
+
+class UsageError(Exception):
+    """A command line that argparse rejects. Carries the parser that rejected it."""
+
+    def __init__(self, parser, message: str):
+        super().__init__(message)
+        self.parser = parser
+
+
+class Parser(argparse.ArgumentParser):
+    """Raises UsageError instead of printing the usage and exiting, so main can say which commands take a flag."""
+
+    def error(self, message):
+        raise UsageError(self, message)
+
+
+@dataclass
+class Every:
+    amount: int
+    unit: str
+    until: tuple[int, int, int]
+    body: list
+    run_to_options: list = field(default_factory=list)   # flags for each run-to of the block, e.g. --speed 4
+
+
+def chain_tokens(text: str) -> list[str]:
+    """Shell-style words of a chain. ; { } and line ends come out as single-character words.
+    A line that starts with # is a comment."""
+    text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    lex = shlex.shlex(text, posix=True, punctuation_chars=CHAIN_PUNCT)
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    try:
+        words = list(lex)
+    except ValueError as e:
+        raise GameError(f"the chain has an open quote ({e})")
+    out = []
+    for w in words:
+        out.extend(w if w and set(w) <= set(CHAIN_PUNCT) else [w])
+    return out
+
+
+def parse_chain(text: str) -> list:
+    """The chain as a list of steps (lists of words) and Every blocks. Checks every step before any runs."""
+    words = iter(chain_tokens(text))
+    nodes = parse_block(words, closed=False)
+    if not nodes:
+        raise GameError(f"the chain has no steps. Example: {CHAIN_EXAMPLE}")
+    return nodes
+
+
+def parse_block(words, closed: bool) -> list:
+    nodes, cur = [], []
+
+    def flush():
+        if cur:
+            check_step(cur)
+            nodes.append(list(cur))
+            cur.clear()
+    for w in words:
+        if w in (";", "\n"):
+            flush()
+        elif w == "{":
+            header = list(cur)
+            cur.clear()
+            nodes.append(parse_every(header, parse_block(words, closed=True)))
+        elif w == "}":
+            if not closed:
+                raise GameError("the chain has a } without its {")
+            flush()
+            return nodes
+        else:
+            cur.append(w)
+    if closed:
+        raise GameError("the chain has a { without its }")
+    flush()
+    return nodes
+
+
+def parse_every(header: list[str], body: list) -> Every:
+    form = "every SPAN until DATE [RUN-TO FLAGS] { STEPS }, e.g. every +1d until 1337-06-01 --speed 4 { effect f.txt }"
+    if len(header) < 4 or header[0] != "every" or header[2] != "until":
+        raise GameError(f"a {{ block needs the form {form}; got: {' '.join(header) or 'nothing'} {{")
+    span = EVERY_SPAN.fullmatch(header[1])
+    if not span or int(span[1]) < 1:
+        raise GameError(f"the span of every must be like +14d, +1m or +1y; got {header[1]!r}")
+    until, name = parse_checkpoint(header[3])
+    if name:
+        raise GameError(f"until takes a date without a save name; got {header[3]!r}")
+    if not body:
+        raise GameError(f"the every block has no steps: {form}")
+    options = header[4:]
+    if options and len(parse_step(["run-to", header[3], *options]).checkpoints) > 1:
+        raise GameError(f"after the date, every takes only run-to flags such as --speed 4; got {' '.join(options)!r}")
+    return Every(int(span[1]), span[2], until, body, options)
+
+
+def parse_step(words: list[str]) -> argparse.Namespace:
+    try:
+        return build_parser().parse_args(words)
+    except UsageError as e:
+        raise GameError(f"step `{shlex.join(words)}`: {usage_text(e, words)}")
+
+
+def check_step(words: list[str]) -> None:
+    if words[0] in CHAIN_DENY:
+        raise GameError(f"step `{shlex.join(words)}`: {words[0]} cannot be a chain step")
+    args = parse_step(words)
+    if args.cmd == "effect":
+        if args.script == "-":
+            raise GameError("a chain step cannot read stdin (effect -); put the effect in a file")
+        missing_effect_file(args.script)
+
+
+def date_in_text(text: str) -> str:
+    """The game date that a step's output reports last, as YYYY-MM-DD, or "". `date` prints the bare date.
+    The last one counts: run-to prints its start date ("speed set to 5 at ...") before "paused at"."""
+    m = ([None] + list(STEP_DATE.finditer(text)))[-1] or re.match(DATE_PATTERN, text)
+    if not m:
+        return ""
+    g = m.groups()
+    if g[0]:
+        return f"{int(g[0])}-{g[1]}-{g[2]}"
+    return f"{int(g[5])}-{MONTHS.index(g[4]) + 1:02d}-{int(g[3]):02d}"
+
+
+class Tee(io.TextIOBase):
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, text):
+        for s in self.streams:
+            s.write(text)
+        return len(text)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
+
+
+class ChainStop(GameError):
+    def __init__(self, message: str, code: int):
+        super().__init__(message)
+        self.code = code
+
+
+class Chain:
+    def __init__(self, out_dir: Path):
+        self.out_dir = out_dir
+        self.n = 0
+        self.date = ""   # the game date that the last step reported, as YYYY-MM-DD, or ""
+
+    def run(self, nodes: list) -> None:
+        for node in nodes:
+            if isinstance(node, Every):
+                self.every(node)
+            else:
+                self.step(node)
+
+    def every(self, node: Every) -> None:
+        """The dates are start + SPAN, start + 2 SPAN and so on, so a late pause does not shift the later
+        dates. A date that the game already reached is skipped: at speed 5 a one-day run-to pauses a day late,
+        and the next run-to then had nothing to run, which gave every sample twice (2026-12-02)."""
+        start = locked_step(script_date)
+        now, k = start, 0
+        while True:
+            k += 1
+            target = add_span(start, k * node.amount, node.unit)
+            if day_number(*target) > day_number(*node.until):
+                return
+            if day_number(*target) <= day_number(*now):
+                print(f"every: skipped {'{}-{:02d}-{:02d}'.format(*target)}; the game is already at "
+                      f"{'{}-{:02d}-{:02d}'.format(*now)}. For exact days, put --speed 4 after the until date",
+                      flush=True)
+                continue
+            self.step(["run-to", "{}-{:02d}-{:02d}".format(*target), *node.run_to_options])
+            self.run(node.body)
+            reported = re.fullmatch(r"(\d+)-(\d+)-(\d+)", self.date)
+            now = tuple(int(x) for x in reported.groups()) if reported else locked_step(script_date)
+
+    def step(self, words: list[str]) -> None:
+        self.n += 1
+        label = shlex.join(words)
+        args = parse_step(words)
+        print(f"== step {self.n}: {label}", flush=True)
+        out, err = io.StringIO(), io.StringIO()
+        saved = dict(PING_OVERRIDE)
+        for key in ("interval", "failures"):
+            if getattr(args, f"ping_{key}", None) is not None:
+                PING_OVERRIDE[key] = getattr(args, f"ping_{key}")
+        try:
+            with redirect_stdout(Tee(sys.stdout, out)), redirect_stderr(Tee(sys.stderr, out, err)):
+                try:
+                    code = run_command(args)
+                except Exception as e:  # a bug in one step must still stop the chain with a report
+                    print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+                    code = 1
+        finally:
+            PING_OVERRIDE.clear()
+            PING_OVERRIDE.update(saved)
+        text = out.getvalue()
+        date = self.date = date_in_text(text)
+        path = self.out_dir / (f"{self.n:02d}-{args.cmd}" + (f"-{date}" if date else "") + ".txt")
+        path.write_text(text, encoding="utf-8")
+        if code:
+            reason = (err.getvalue().strip().splitlines() or [f"exit code {code}"])[-1]
+            raise ChainStop(f"the chain stopped at step {self.n}, `{label}`: {reason}\n"
+                            f"The later steps did not run. Step outputs: {self.out_dir}", code)
+
+
+def cmd_run(args, state):
+    """Run the chain under one hold of the command lock."""
+    text = "\n".join(args.steps)
+    if args.file:
+        text = Path(args.file).read_text(encoding="utf-8-sig") + "\n" + text
+    try:
+        nodes = parse_chain(text)
+    except GameError as e:
+        if len(args.steps) > 1:
+            raise GameError(f"{e}\nThe shell gave the chain as {len(args.steps)} arguments. "
+                            f"Put the whole chain in one quoted argument: {CHAIN_EXAMPLE}")
+        raise
+    job = os.environ.get(JOB_ENV) or time.strftime("%Y%m%d-%H%M%S-run")
+    out_dir = Path(args.out) if args.out else jobs_dir() / f"{job}.steps"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    chain = Chain(out_dir)
+    with CommandLock():
+        try:
+            chain.run(nodes)
+        except ChainStop as e:
+            print(f"error: {e}", file=sys.stderr)
+            return e.code
+    print(f"chain done: {chain.n} steps. Step outputs: {out_dir}")
+    return 0
+
+
+def build_parser() -> "Parser":
+    ap = Parser(
+        prog="pdx-game", description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Every command that uses the game starts a job and returns at once with the job id.\n"
+        "Then run `pdx-game wait ID --until-done` as a background command. It prints the result when the job\n"
+        "ends and exits with the job's own exit code. Do not repeat `wait` in a shell loop.\n"
+        "Only one game job runs at a time; a command started while one runs fails and names it.\n"
+        "To run more than one command, use ONE chain. It is one job that runs the steps in order:\n"
+        f"  {CHAIN_EXAMPLE}\n"
+        "Do not chain pdx-game calls with && or a shell loop. See `pdx-game run --help`.")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     def add(name, fn, help, timeout=None):
         p = sub.add_parser(name, help=help, description=help)
         p.set_defaults(fn=fn)
         if timeout is not None:
-            p.add_argument("--timeout", type=float, default=timeout, help="seconds to wait")
+            p.add_argument("--timeout", type=float, default=timeout,
+                           help=f"seconds to wait for the game to answer (default {timeout:g})")
+        if name not in FOREGROUND:
+            add_ping_overrides(p)
         return p
 
-    add("status", cmd_status, "game process, bridge and launch history")
+    add("status", cmd_status, "game process, lock holder, bridge and launch history (takes no lock)")
+    p = add("run", cmd_run, "run several pdx-game commands in order as one job. Each step starts when the "
+            "one before it is done, and no other command can come between two steps. The first failed "
+            "step stops the chain. Each step's output is printed and saved to its own file, named by step "
+            "number, command and game date")
+    p.formatter_class = argparse.RawDescriptionHelpFormatter
+    p.epilog = ("Steps split at ';' and at line ends. Quote an effect text inside a step with single quotes.\n"
+                "  pdx-game run \"run-to 1337-04-16; effect f.txt; run-to 1337-04-30; effect f.txt\"\n"
+                "Repeat steps at each date SPAN apart (it runs to the date, then the steps), up to DATE:\n"
+                "  pdx-game run \"every +14d until 1337-06-01 { effect f.txt }\"\n"
+                "Run-to flags after the date apply to each run-to of the block. Speed 4 stops on each exact day:\n"
+                "  pdx-game run \"every +1d until 1337-04-30 --speed 4 { effect f.txt }\"\n"
+                "A steps file takes one step per line; a line that starts with # is a comment:\n"
+                "  pdx-game run --file steps.txt")
+    p.add_argument("steps", nargs="*", metavar="STEPS", help="the steps, in one quoted argument")
+    p.add_argument("--file", metavar="FILE", help="read the steps from this file")
+    p.add_argument("--out", metavar="DIR",
+                   help="folder for the step output files (default: the job folder, printed at the end)")
+    p = add("wait", cmd_wait, "print a job's output when it ends; waits up to 60 s. Exit code: the job's "
+            "own, or 3 with STILL RUNNING when the job has not ended. To wait for the end, run "
+            "`pdx-game wait ID --until-done` as a background command")
+    p.add_argument("id", nargs="?", help="job id (default: the newest job; --until-done needs it)")
+    p.add_argument("--until-done", action="store_true",
+                   help="wait until the job ends, with no time limit, and exit with the job's own exit code. "
+                   "Run it as a background command, not in the foreground")
+    p.add_argument("--timeout", type=float, default=60, metavar="SECONDS", help=argparse.SUPPRESS)
+    p = add("job", cmd_wait, "print a job's output so far, without waiting. "
+            "Exit code: the job's own, or 3 while it still runs")
+    p.add_argument("id", nargs="?", help="job id (default: the newest job)")
+    p.set_defaults(timeout=0, until_done=False)
+    p = add("ping", cmd_ping, "show or set the ping rule: the game counts as not responding only after "
+            "FAILURES probes in a row show Not Responding and no new CPU time or debug.log change, INTERVAL s "
+            "apart. A responding probe or one with progress resets the count. A command reports the change "
+            "and keeps waiting. Commands take --ping-interval and --ping-failures to override it")
+    p.add_argument("--interval", type=float, metavar="SECONDS", help="seconds between probes (default 5)")
+    p.add_argument("--failures", type=int, metavar="N", help="failed probes in a row (default 3)")
+    p = add("jobs", cmd_jobs, "list the background jobs, newest last")
+    p.add_argument("-n", type=int, default=20, help="how many jobs to list (default 20)")
+    p = add("probe", cmd_probe, "read the game process, debug.log and crash reporter (no lock, no bridge)")
+    p.add_argument("--watch", type=float, metavar="SECONDS", help="take one reading every SECONDS until stopped")
+    p.add_argument("--out", help="with --watch: append CSV rows to this file instead of printing them")
     p = add("inject", cmd_inject, "write the bridge into a local mod of the active playset")
     p.add_argument("--mod", help="mod folder name (default: first local enabled mod)")
     add("remove", cmd_remove, "delete the bridge files")
     p = add("watch", cmd_watch, "re-inject the bridge whenever something removes it")
     p.add_argument("--duration", type=float, default=3600)
-    p = add("launch", cmd_launch, "start a new observer game (or, with --play, a played game) and pause it",
-            timeout=600)
+    p = add("launch", cmd_launch, "start a new observer game (or, with --play, a played game) and pause it. "
+            "To start from a save, use `pdx-game load <save>`", timeout=600)
     p.add_argument("--play", metavar="TAG",
                    help="play this country instead of observing, to test GUI that needs a player (example: FRA)")
     p.add_argument("--approved", action="store_true", help="the user approved this launch")
@@ -2866,9 +4321,12 @@ def main(argv=None):
     p.add_argument("--speed", type=int, default=5,
                    help="game speed to set after the load (OnSetGameSpeed value); default 5, the fastest")
     p.add_argument("--observe", action=argparse.BooleanOptionalAction, default=True,
-                   help="run the console command observe after the load (default: yes)")
+                   help="enter observer mode through the lobby Observe button (default: yes). --no-observe "
+                   "presses Start, which plays the country that the save preselects")
+    p.add_argument("--play", metavar="TAG",
+                   help="play this country: enter observer mode, then run the console command `tag TAG`")
     p.add_argument("--keep-popups", action="store_true",
-                   help="with --no-observe: leave event windows and message popups for the player to answer")
+                   help="with --play or --no-observe: leave event windows and message popups for the player")
     p = add("popups", cmd_popups, "answer event windows and message popups automatically in a played game, "
             "or leave them to the player")
     p.add_argument("mode", choices=["on", "off", "status"],
@@ -2881,6 +4339,7 @@ def main(argv=None):
     def add_ps(name, fn, help):
         q = pss.add_parser(name, help=help, description=help)
         q.set_defaults(fn=fn)
+        add_ping_overrides(q)
         return q
     add_ps("list", cmd_playset_list, "print each playset with its enabled mods and DLC; * marks the active one")
     q = add_ps("activate", cmd_playset_activate, "make this playset the only active one")
@@ -2942,7 +4401,51 @@ def main(argv=None):
     q.add_argument("--approved", action="store_true", help="the user approved this prune")
     savecmd.register(sub, SAVE_DIR)
     battlecmd.register(sub)
-    p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there and save when named", timeout=3600)
+    hl = sub.add_parser("headless", help="run eu5.exe with no graphics in its own user folder for a set number of "
+                        "months, and list, show, stop and clean those runs",
+                        description="Headless runs: eu5.exe with -nographics as an observer game that runs a set "
+                        "number of months and exits. Each run gets its own user folder, pdx_settings.json and "
+                        "playsets.json, so the real playsets.json is never touched. Several runs can go at once. "
+                        "The bridge, console, effect and GUI commands do not apply to headless runs. "
+                        f"Runs go to {HEADLESS_ROOT} (PDX_HEADLESS_ROOT or --root changes it).")
+    hls = hl.add_subparsers(dest="headless_cmd", required=True, metavar="ACTION")
+    q = hls.add_parser("start", help="start a run as a job; the job prints each NEW YEAR line and a report at the end",
+                       description="Start a headless run as a job. It does not block or use the user's game. "
+                       "The job prints each NEW YEAR line of game.log and, when eu5.exe exits, the paths of the "
+                       "saves and logs and the mod mount checks.")
+    q.set_defaults(fn=cmd_headless_start)
+    q.add_argument("--months", type=int, default=12, help="months to run before the game exits (default 12)")
+    q.add_argument("--seed", type=int, default=101, help="random seed, for repeatable A/B runs (default 101)")
+    q.add_argument("--save-at", action="append", metavar="DATE",
+                   help="save on this date: 1347-04-01, 1347.04.01 or a bare year like 1400. Repeatable")
+    q.add_argument("--mod", action="append", metavar="PATH",
+                   help="mod folder (WSL or Windows path) with .metadata/metadata.json. Repeatable, in load "
+                   f"order (default {HEADLESS_MOD}, or PDX_HEADLESS_MOD)")
+    q.add_argument("--dlc", action="append", metavar="ID",
+                   help=f"paradoxAppId to enable. Repeatable; it replaces the default list ({', '.join(HEADLESS_DLC)})")
+    q.add_argument("--extra", action="append", metavar="ARG",
+                   help="one more eu5.exe argument. Write it with '=': --extra=-profile_ticktasks. Repeatable")
+    q.add_argument("--rule", action="append", metavar="RULE=SETTING",
+                   help="game rule for the run, like ai_aggression=ai_high_aggression. Repeatable. "
+                   f"Default {', '.join(f'{k}={v}' for k, v in HEADLESS_RULES.items())}; other rules keep the "
+                   "game's default")
+    q.add_argument("--name", help="run name and folder name (default: start time and seed)")
+    q.add_argument("--root", help=f"folder for the run folders (default {HEADLESS_ROOT})")
+    q = hls.add_parser("list", help="list the runs: state, months, seed, saves, last NEW YEAR line, folder")
+    q.set_defaults(fn=cmd_headless_list, foreground=True)
+    q = hls.add_parser("show", help="print where a run keeps its saves and logs, and its mount and error checks")
+    q.set_defaults(fn=cmd_headless_show, foreground=True)
+    q.add_argument("name")
+    q = hls.add_parser("stop", help="kill the eu5.exe of a running headless run (never the user's game)")
+    q.set_defaults(fn=cmd_headless_stop, foreground=True)
+    q.add_argument("name")
+    q = hls.add_parser("clean", help="send run folders to the Recycle Bin (lists them unless --approved)")
+    q.set_defaults(fn=cmd_headless_clean, foreground=True)
+    q.add_argument("names", nargs="*", metavar="NAME")
+    q.add_argument("--ended", action="store_true", help="every run that ended or was stopped")
+    q.add_argument("--approved", action="store_true", help="the user approved this clean")
+    p = add("run-to", cmd_run_to, "run to each checkpoint date, pause there and save when named. One run-to "
+            "at a time; to run effects between dates, use `pdx-game run`", timeout=3600)
     p.add_argument("checkpoints", nargs="+", metavar="DATE[:SAVE]", help="a date like 1342-01-01, or a span like +30d, +6m or +2y that counts from the "
                    "checkpoint before it (the first from today); :NAME saves there")
     p.add_argument("--speed", type=int, default=5,
@@ -3001,8 +4504,92 @@ def main(argv=None):
     add("idle-sleep", cmd_idle_sleep, "internal: sleep the bridge after IDLE_SLEEP idle seconds "
         "(started by every command; PDX_GAME_IDLE_SLEEP=0 turns it off)")
 
-    args = ap.parse_args(argv)
+    return ap
+
+
+def flag_owners(ap: argparse.ArgumentParser) -> dict[str, list[str]]:
+    """Each option string, with the commands that take it."""
+    owners: dict[str, list[str]] = {}
+
+    def walk(parser, name):
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub_name, sub in action.choices.items():
+                    walk(sub, f"{name} {sub_name}".strip())
+            elif name:
+                for opt in action.option_strings:
+                    if opt not in ("-h", "--help"):
+                        owners.setdefault(opt, []).append(name)
+    walk(ap, "")
+    return owners
+
+
+def usage_text(e: UsageError, argv: list[str]) -> str:
+    """A usage error in plain words: for a flag that this command does not take, the commands that take it."""
+    ap = build_parser()
+    cmd = next((a for a in argv if not a.startswith("-")), None)
+    names = sub_names(ap)
+    if cmd not in names:
+        if cmd is None:
+            return f"give a command. `pdx-game --help` lists them. To run several in order: {CHAIN_EXAMPLE}"
+        return f"there is no command '{cmd}'. `pdx-game --help` lists them"
+    msg = str(e)
+    m = re.match(r"unrecognized arguments: (.*)", msg)
+    if m:
+        owners = flag_owners(ap)
+        lines = []
+        for word in m[1].split():
+            flag = word.split("=")[0]
+            if not flag.startswith("-"):
+                lines.append(f"`pdx-game {cmd}` does not take the extra argument '{word}'")
+                continue
+            takers = [n for n in owners.get(flag, []) if n != cmd]
+            lines.append(f"`pdx-game {cmd}` does not take {flag}. "
+                         + (f"{flag} belongs to: {', '.join(takers)}" if takers
+                            else f"no pdx-game command takes {flag}"))
+        if cmd == "run" or any(w in names for w in m[1].split()):
+            lines.append(f"Several commands go in one quoted chain: {CHAIN_EXAMPLE}")
+        return "\n".join(lines) + f"\n`pdx-game {cmd} --help` lists its options"
+    return f"{e.parser.prog}: {msg}\n{e.parser.format_usage().strip()}\n`{e.parser.prog} --help` explains it"
+
+
+def sub_names(ap: argparse.ArgumentParser) -> set[str]:
+    for action in ap._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return set(action.choices)
+    return set()
+
+
+def main(argv=None):
+    ap = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     try:
+        args = ap.parse_args(argv)
+    except UsageError as e:
+        print(f"error: {usage_text(e, argv)}", file=sys.stderr)
+        return 2
+    job_id = os.environ.get(JOB_ENV)
+    if args.cmd in ("launch", "load") and not job_id:
+        # A job that only fails inside reports the mistake one wait later, so check before the job starts
+        refusal = game_start_refusal(args.cmd, args, shlex.join(argv))
+        if refusal:
+            print(f"error: {refusal}\npdx-game started no job.", file=sys.stderr)
+            return 1
+    if args.cmd not in FOREGROUND and not getattr(args, "foreground", False) and not job_id:
+        return run_as_job(args, argv)
+    for key in ("interval", "failures"):
+        if getattr(args, f"ping_{key}", None) is not None:
+            PING_OVERRIDE[key] = getattr(args, f"ping_{key}")
+    code = run_command(args)
+    if job_id and args.cmd not in FOREGROUND:
+        finish_job(job_id, code)
+    return code
+
+
+def run_command(args) -> int:
+    try:
+        if CommandLock.depth == 0 and (args.cmd not in UNLOCKED or args.cmd in ("run", "run-to")):
+            lock_busy_at_once()
         if args.cmd in UNLOCKED:
             # These commands run long. They take the lock per step and save their own state.
             return args.fn(args, load_state()) or 0
@@ -3022,7 +4609,8 @@ def main(argv=None):
         return 1
 
 
-UNLOCKED = {"watch", "run-to", "stall-watch", "saves", "savedata", "battle-sim", "idle-sleep"}
+UNLOCKED = {"run", "headless", "watch", "run-to", "stall-watch", "saves", "savedata", "battle-sim", "idle-sleep", "status", "probe",
+            "ping", "wait", "job", "jobs"}
 
 
 if __name__ == "__main__":
